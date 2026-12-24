@@ -14,8 +14,8 @@
 #   --ref REF          Branch, tag, or commit to install (default: master)
 #   --source DIR       Use a local checkout instead of downloading
 #   --proxy URL        Mirror to fetch GitHub through, PREPENDED to the URL:
-#                      --proxy https://ghproxy.chenshaowen.com fetches
-#                      https://ghproxy.chenshaowen.com/https://github.com/...
+#                      --proxy https://ghproxy.example.com fetches
+#                      https://ghproxy.example.com/https://github.com/...
 #                      (also read from $DSH_PROXY)
 #   --bin-dir DIR      Where to put the `dsh-node` command
 #                      (default: /usr/local/bin when writable, else ~/.local/bin)

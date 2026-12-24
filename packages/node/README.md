@@ -152,4 +152,4 @@ hanging on them.
 
 ## License
 
-MIT © Shaowen Chen — see [LICENSE](https://github.com/shaowenchen/dsh-remote-node/blob/master/LICENSE).
+MIT © shaowenchen — see [LICENSE](https://github.com/shaowenchen/dsh-remote-node/blob/master/LICENSE).

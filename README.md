@@ -130,7 +130,7 @@ nvm fetches `nvm.sh` itself, from the same blocked host, and its installer has n
 proxy option of its own.**
 
 ```sh
-PROXY=  # if github.com is unreachable, e.g. https://ghproxy.chenshaowen.com
+PROXY=  # if github.com is unreachable, e.g. https://ghproxy.example.com
 
 # -- nvm --
 # METHOD=script downloads the scripts instead of git-cloning, which also means
@@ -180,12 +180,12 @@ it at *run* time as well, since `dsh-node` is a Node program.
 
 Every block below starts with an empty `PROXY`. **If `github.com` is unreachable
 from that machine — mainland China, typically — set it to a mirror that
-prepends**, e.g. `https://ghproxy.chenshaowen.com`; leave it empty otherwise.
+prepends**, e.g. `https://ghproxy.example.com`; leave it empty otherwise.
 
 ### On the dsh host
 
 ```sh
-PROXY=  # if github.com is unreachable, e.g. https://ghproxy.chenshaowen.com
+PROXY=  # if github.com is unreachable, e.g. https://ghproxy.example.com
 
 curl -fsSL "${PROXY:+$PROXY/}https://raw.githubusercontent.com/shaowenchen/dsh-remote-node/master/scripts/install-host.sh" \
   | sh -s -- --proxy "$PROXY"
@@ -201,7 +201,7 @@ It defaults to `$HOME/.dsh-remote-node`, which is right for most
 setups; pass it when the work belongs somewhere else, such as a mounted volume:
 
 ```sh
-PROXY=  # if github.com is unreachable, e.g. https://ghproxy.chenshaowen.com
+PROXY=  # if github.com is unreachable, e.g. https://ghproxy.example.com
 
 curl -fsSL "${PROXY:+$PROXY/}https://raw.githubusercontent.com/shaowenchen/dsh-remote-node/master/scripts/install-host.sh" \
   | sh -s -- --cwd /data/.dsh-remote-node --proxy "$PROXY"
@@ -293,7 +293,7 @@ it says.
 Run this **on the machine that becomes the execution world**, then connect it:
 
 ```sh
-PROXY=  # if github.com is unreachable, e.g. https://ghproxy.chenshaowen.com
+PROXY=  # if github.com is unreachable, e.g. https://ghproxy.example.com
 
 curl -fsSL "${PROXY:+$PROXY/}https://raw.githubusercontent.com/shaowenchen/dsh-remote-node/master/scripts/install-node.sh" \
   | sh -s -- --bin-dir ~/.local/bin --proxy "$PROXY"
@@ -398,7 +398,7 @@ on every registration.
 ### Removing it
 
 ```sh
-PROXY=  # if github.com is unreachable, e.g. https://ghproxy.chenshaowen.com
+PROXY=  # if github.com is unreachable, e.g. https://ghproxy.example.com
 
 # On the host — removes the plugin symlink and the config entries it added.
 curl -fsSL "${PROXY:+$PROXY/}https://raw.githubusercontent.com/shaowenchen/dsh-remote-node/master/scripts/uninstall.sh" \
@@ -446,4 +446,4 @@ node-side implementation, and the adapter that forwards it.
 
 ## License
 
-MIT © Shaowen Chen — see [LICENSE](LICENSE).
+MIT © shaowenchen — see [LICENSE](LICENSE).
