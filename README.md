@@ -1,5 +1,7 @@
 # dsh-remote-node
 
+English | [简体中文](./README.zh-CN.md)
+
 Turn a **remote machine** into a [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness)
 (`dsh`) execution world.
 
@@ -103,10 +105,14 @@ running a duplicate agent therefore stays up — but see
 [one agent per node](#on-the-node), because a duplicate is still not a state to
 leave running.
 
-## Usage
+## Installation
 
 Both installers are `sh` scripts that fetch the source and build it on the
-machine they run on. They need:
+machine they run on.
+
+### Requirements
+
+They need:
 
 | | Required | For |
 |---|---|---|
@@ -192,13 +198,14 @@ curl -fsSL "${PROXY:+$PROXY/}https://raw.githubusercontent.com/shaowenchen/dsh-r
 ```
 
 That downloads the package, builds it, links it into the dsh profile, and writes
-the plugin config below into `$DSH_HOME/profiles/web/cordis.patch.yml`. It works
-inside the `deepseek-harness-web` container too, where no package manager exists.
-Skip to [On the node](#on-the-node) if you do not want to read the config.
+the plugin config described in [Configuration](#configuration) into
+`$DSH_HOME/profiles/web/cordis.patch.yml`. It works inside the
+`deepseek-harness-web` container too, where no package manager exists. Skip to
+[On the node](#on-the-node) if you do not want to read the config.
 
 **`--cwd` is a path on the NODE**, in the node's namespace — not this machine's.
-It defaults to `$HOME/.dsh-remote-node`, which is right for most
-setups; pass it when the work belongs somewhere else, such as a mounted volume:
+It defaults to `$HOME/.dsh-remote-node`, which is right for most setups; pass it
+when the work belongs somewhere else, such as a mounted volume:
 
 ```sh
 PROXY=  # if github.com is unreachable, e.g. https://ghproxy.example.com
@@ -218,6 +225,141 @@ which is common in examples but safe nowhere: `/srv` is a Linux convention that
 macOS lacks entirely, and on Linux it exists but is empty, so that path exists
 by default on no platform at all.
 
+### On the node
+
+Run this **on the machine that becomes the execution world**, then connect it:
+
+```sh
+PROXY=  # if github.com is unreachable, e.g. https://ghproxy.example.com
+
+curl -fsSL "${PROXY:+$PROXY/}https://raw.githubusercontent.com/shaowenchen/dsh-remote-node/master/scripts/install-node.sh" \
+  | sh -s -- --bin-dir ~/.local/bin --proxy "$PROXY"
+```
+
+The requirements are in [Requirements](#requirements); the one worth repeating
+here is that `node` and `npm` must be on `PATH` for a **non-interactive** shell.
+`$SHELL` is consulted only as a *fallback* for the case where a login rc file is
+what put `node` there (nvm), so a host that leaves `SHELL` unset — a container, a
+Kubernetes pod — is fine, but a machine where `node` is only defined in an
+interactive shell is not.
+
+Then connect it. `wss://` here is the host's public address, not a local port:
+
+```sh
+dsh-node --url wss://<host>/node/v1 \
+  --credential <the value install-host.sh printed> \
+  --cwd ~/.dsh-remote-node
+```
+
+It logs `registered as <nodeId> (generation 1, cwd ...)` when connected, and
+reconnects with backoff after a drop. `dsh-node --describe` prints this
+machine's identity without connecting.
+
+**Run exactly one agent per node id.** The channel is single-slot, and the node
+id defaults to this machine's hostname, so a second agent for the same id is
+refused as `busy`. That refusal is retried rather than fatal — the agent waits
+for the slot instead of exiting — but two contenders swapping one slot is not a
+state to leave running. The usual cause is a supervisor starting an agent while
+an earlier manual `nohup`/`ssh` one is still alive; check with:
+
+```sh
+pgrep -af agent-cli.js   # expect exactly one line
+```
+
+<details>
+<summary>Keeping it up with pm2</summary>
+
+Any supervisor works, and `pm2` is the one that needs a note — for where a
+credential ends up, and for what `dsh-node` actually is.
+
+**Keep the credential out of the command line.** A `--credential` argument is
+readable by anything that can run `ps`, and pm2 also writes its command line
+into its own dump file — a bearer token, retained somewhere you will not think
+to look for it. Use `--credential-file` instead; it is the same value, at rest
+in a `0600` file:
+
+```sh
+# the subshell umask is what makes the file 0600 — without it the redirection
+# creates it world-readable for the moment before you think to chmod it
+(umask 077; printf '%s\n' '<the value install-host.sh printed>' > ~/.dsh-node-credential)
+
+pm2 start ~/.local/bin/dsh-node --name dsh-node --interpreter none -- \
+  --credential-file ~/.dsh-node-credential \
+  --url wss://<host>/node/v1 \
+  --cwd ~/.dsh-remote-node
+
+pm2 save    # otherwise the process list does not survive a reboot
+```
+
+**The environment is not a way around that.** pm2 reads `--env` and
+`ecosystem.config.js` from disk, and records both in the dump, so a token moved
+into an environment variable is the same disclosure one indirection later.
+Anything other than the file above should be a secret your supervisor reads at
+launch from a `0600` source.
+
+**Start it from one supervisor only.** pm2's restart-on-failure is exactly the
+scenario the `busy` retry exists for, and exactly the one that must not be
+doubled — a manual `dsh-node` or a second supervisor beside pm2 leaves two
+agents trading the node's single slot. The `pgrep` check above is the one to
+run.
+
+**`--interpreter none` and the `--` are pm2 syntax, not dsh-node's.** `dsh-node`
+is a `sh` wrapper around `agent-cli.js`, with the interpreter path baked in by
+the installer, so it is meant to be executed, not run as JavaScript — and `--`
+is what tells pm2 everything after it belongs to the agent rather than to pm2.
+
+</details>
+
+Two machines that share a hostname collide the same way, permanently, since
+neither is ever the only claimant. Give one of them an explicit `--node-id` in
+that case; two different ids on one host would also "work", but they are two
+execution worlds competing for the same machine, which is the thing the
+single-slot rule exists to prevent.
+
+A refusal does not always mean a duplicate, though. The slot is released when
+the **host** notices the previous connection is gone, and a peer that died
+without a clean close (a killed process, a severed link) is not noticed until the
+heartbeat gives up on it — up to `2 × heartbeatIntervalMs`. A `busy` refusal
+within a few seconds of a restart is that window, not a second agent, and the
+retry clears it on its own. If a machine is being supervised, keep it to one
+supervisor set to restart on failure; the agent exits non-zero only for refusals
+that retrying cannot fix (a protocol mismatch or a bad credential).
+
+The credential must match the one in the host's plugin config. If you used
+`install-host.sh`, it generated one and printed it; the same value is in
+`$DSH_HOME/node-credential`. A generated credential is 32 characters of
+`[A-Za-z0-9]`, which is short enough to paste here directly. Both sides
+presenting nothing means the channel does not authenticate, and the host says so
+on every registration.
+
+### Removing it
+
+```sh
+PROXY=  # if github.com is unreachable, e.g. https://ghproxy.example.com
+
+# On the host — removes the plugin symlink and the config entries it added.
+curl -fsSL "${PROXY:+$PROXY/}https://raw.githubusercontent.com/shaowenchen/dsh-remote-node/master/scripts/uninstall.sh" \
+  | sh -s -- --host
+
+# On the node — removes the command and the cached source.
+curl -fsSL "${PROXY:+$PROXY/}https://raw.githubusercontent.com/shaowenchen/dsh-remote-node/master/scripts/uninstall.sh" \
+  | sh -s -- --node
+```
+
+With no flags it undoes whichever half is present. **Restart dsh afterwards** —
+the patch layer is read at startup, so a running host keeps the plugin mounted
+until then.
+
+What it deliberately leaves alone: the workspace directory (it holds the
+agent's work — `--purge-workspace` removes it), the generated credential (a
+secret is not a script's to delete), and any patch entry you wrote yourself. It
+only removes lines carrying the installer's own marker comments, and refuses to
+delete a `dsh-node` it did not generate.
+
+## Configuration
+
+The config the host installer writes:
+
 <details>
 <summary>The config it writes</summary>
 
@@ -226,7 +368,7 @@ by default on no platform at all.
     - id: node-registry
       name: '@shaowenchen/dsh-remote-node'
       config:
-        cwd: /home/you/.dsh-remote-node  # working directory ON THE NODE
+        cwd: ~/.dsh-remote-node  # working directory ON THE NODE
         credential: <generated by the installer>  # what agents must present
         heartbeatIntervalMs: 2000  # ping cadence and pong deadline
         onDisconnect: orphan       # orphan | terminate node processes on a drop
@@ -274,150 +416,21 @@ by default on no platform at all.
 # fail every command with a missing-executable error that names the wrong thing.
 ```
 
+</details>
+
 The two adapters take no required options. They accept a `cwd` and ignore it: the
 working directory belongs to the node, and the registry already carries it. Mount
 only the adapters you want — the entry points are independent.
 
 **Where commands run.** The host sends its own idea of the working directory —
 the shell layer passes the session workspace, which is a path as the host sees
-it (`/Users/you/project`). The node checks that path against its own filesystem:
-if it exists there it is used as given, and if it does not it falls back to the
+it (`$HOME/project`). The node checks that path against its own filesystem: if
+it exists there it is used as given, and if it does not it falls back to the
 directory the agent was started with. So a plain session works without anyone
 knowing the remote layout, and naming a real remote directory still means what
 it says.
 
-</details>
-
-### On the node
-
-Run this **on the machine that becomes the execution world**, then connect it:
-
-```sh
-PROXY=  # if github.com is unreachable, e.g. https://ghproxy.example.com
-
-curl -fsSL "${PROXY:+$PROXY/}https://raw.githubusercontent.com/shaowenchen/dsh-remote-node/master/scripts/install-node.sh" \
-  | sh -s -- --bin-dir ~/.local/bin --proxy "$PROXY"
-```
-
-The requirements are in [Usage](#usage); the one worth repeating here is that
-`node` and `npm` must be on `PATH` for a **non-interactive** shell. `$SHELL` is
-consulted only as a *fallback* for the case where a login rc file is what put
-`node` there (nvm), so a host that leaves `SHELL` unset — a container, a
-Kubernetes pod — is fine, but a machine where `node` is only defined in an
-interactive shell is not.
-
-Then connect it. `wss://` here is the host's public address, not a local port:
-
-```sh
-dsh-node --url wss://<host>/node/v1 \
-  --credential <the value install-host.sh printed> \
-  --cwd ~/.dsh-remote-node
-```
-
-It logs `registered as <nodeId> (generation 1, cwd ...)` when connected, and
-reconnects with backoff after a drop. `dsh-node --describe` prints this
-machine's identity without connecting.
-
-**Run exactly one agent per node id.** The channel is single-slot, and the node
-id defaults to this machine's hostname, so a second agent for the same id is
-refused as `busy`. That refusal is retried rather than fatal — the agent waits
-for the slot instead of exiting — but two contenders swapping one slot is not a
-state to leave running. The usual cause is a supervisor starting an agent while
-an earlier manual `nohup`/`ssh` one is still alive; check with:
-
-```sh
-pgrep -af agent-cli.js   # expect exactly one line
-```
-
-<details>
-<summary>Keeping it up with pm2</summary>
-
-Any supervisor works, and `pm2` is the one that needs a note — for where a
-credential ends up, and for what `dsh-node` actually is.
-
-**Keep the credential out of the command line.** A `--credential` argument is
-readable by anything that can run `ps`, and pm2 also writes its command line
-into its own dump file — a bearer token, retained somewhere you will not think
-to look for it. Use `--credential-file` instead; it is the same value, at rest
-in a `0600` file:
-
-```sh
-# the subshell umask is what makes the file 0600 — without it the redirection
-# creates it world-readable for the moment before you think to chmod it
-(umask 077; printf '%s\n' '<the value install-host.sh printed>' > ~/.dsh-node-credential)
-
-pm2 start /root/.local/bin/dsh-node --name dsh-node --interpreter none -- \
-  --credential-file ~/.dsh-node-credential \
-  --url wss://<host>/node/v1 \
-  --cwd /root/.dsh-remote-node
-
-pm2 save    # otherwise the process list does not survive a reboot
-```
-
-**The environment is not a way around that.** pm2 reads `--env` and
-`ecosystem.config.js` from disk, and records both in the dump, so a token moved
-into an environment variable is the same disclosure one indirection later.
-Anything other than the file above should be a secret your supervisor reads at
-launch from a `0600` source.
-
-**Start it from one supervisor only.** pm2's restart-on-failure is exactly the
-scenario the `busy` retry exists for, and exactly the one that must not be
-doubled — a manual `dsh-node` or a second supervisor beside pm2 leaves two
-agents trading the node's single slot. The `pgrep` check above is the one to
-run.
-
-**`--interpreter none` and the `--` are pm2 syntax, not dsh-node's.** `dsh-node`
-is a `sh` wrapper around `agent-cli.js`, with the interpreter path baked in by
-the installer, so it is meant to be executed, not run as JavaScript — and `--`
-is what tells pm2 everything after it belongs to the agent rather than to pm2.
-
-</details>
-
-Two machines that share a hostname collide the same way, permanently, since
-neither is ever the only claimant. Give one of them an explicit
-`--node-id` in that case; two different ids on one host would also "work", but
-they are two execution worlds competing for the same machine, which is the thing
-the single-slot rule exists to prevent.
-
-A refusal does not always mean a duplicate, though. The slot is released when
-the **host** notices the previous connection is gone, and a peer that died
-without a clean close (a killed process, a severed link) is not noticed until the
-heartbeat gives up on it — up to `2 × heartbeatIntervalMs`. A `busy` refusal
-within a few seconds of a restart is that window, not a second agent, and the
-retry clears it on its own. If a machine is being supervised, keep it to one
-supervisor set to restart on failure; the agent exits non-zero only for refusals
-that retrying cannot fix (a protocol mismatch or a bad credential).
-
-The credential must match the one in the host's plugin config. If you used
-`install-host.sh`, it generated one and printed it; the same value is in
-`$DSH_HOME/node-credential`. A generated credential is 32 characters of
-`[A-Za-z0-9]`, which is short enough to paste here directly. Both sides
-presenting nothing means the channel does not authenticate, and the host says so
-on every registration.
-
-### Removing it
-
-```sh
-PROXY=  # if github.com is unreachable, e.g. https://ghproxy.example.com
-
-# On the host — removes the plugin symlink and the config entries it added.
-curl -fsSL "${PROXY:+$PROXY/}https://raw.githubusercontent.com/shaowenchen/dsh-remote-node/master/scripts/uninstall.sh" \
-  | sh -s -- --host
-
-# On the node — removes the command and the cached source.
-curl -fsSL "${PROXY:+$PROXY/}https://raw.githubusercontent.com/shaowenchen/dsh-remote-node/master/scripts/uninstall.sh" \
-  | sh -s -- --node
-```
-
-With no flags it undoes whichever half is present. **Restart dsh afterwards** —
-the patch layer is read at startup, so a running host keeps the plugin mounted
-until then.
-
-What it deliberately leaves alone: the workspace directory (it holds the
-agent's work — `--purge-workspace` removes it), the generated credential (a
-secret is not a script's to delete), and any patch entry you wrote yourself. It
-only removes lines carrying the installer's own marker comments, and refuses to
-delete a `dsh-node` it did not generate.
+## Usage
 
 ### Then just talk to it
 
@@ -437,6 +450,32 @@ That is the whole interaction. The prompt does not change; what changes is where
 the work lands. With the node disconnected both fail rather than reporting the
 host's numbers — a missing node is a failed execution world, never a fallback.
 See [SECURITY.md](SECURITY.md).
+
+## Development and testing
+
+The code lives in `packages/node` and requires Node **22+** (`engines`). The test
+suite uses Node's built-in test runner, which strips the TypeScript types itself
+— there is no extra test framework to install.
+
+```sh
+cd packages/node
+npm ci
+npm run typecheck   # tsc --noEmit
+npm test            # node --test over tests/*.spec.ts
+npm run build       # emits lib/ and lib/types/
+node lib/agent-cli.js --describe
+```
+
+CI (`.github/workflows/ci.yml`) runs the same typecheck, test, build, and CLI
+smoke test, plus an install under `NODE_ENV=production` and a check that every
+package entry point resolves.
+
+The tests are `*.spec.ts` under `packages/node/tests/`. They prefer real
+sockets, real HTTP servers, and real `NodeAgent` instances over mocks, and the
+fail-closed and parity suites are the executable contracts for the project:
+a disconnected node must never fall back to the host, and both adapters must
+keep matching the local backends. See [CONTRIBUTING.md](CONTRIBUTING.md) for the
+layout, conventions, and how to add an operation.
 
 ## Contributing
 
