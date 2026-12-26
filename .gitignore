@@ -26,3 +26,27 @@ lib/
 # Logs
 *.log
 npm-debug.log*
+
+# ── Secrets / temporary / local-only files (2026-12-27) ──
+*.tmp
+*.bak
+*.orig
+tmp/
+.cache/
+coverage/
+.venv/
+__pycache__/
+.env.*
+!.env.example
+!.env.sample
+*.pem
+*.key
+*.p12
+*.kdbx
+cookies*.json
+*session*.json
+wx_session*
+*.sqlite*
+*.db
+/dist/
+/build/
