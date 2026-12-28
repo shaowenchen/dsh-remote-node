@@ -46,12 +46,16 @@ export type NodeFsErrorCode =
   | 'FS_NOT_REGULAR_FILE'
   | 'FS_TOO_LARGE'
   | 'FS_PERMISSION_DENIED'
+  | 'FS_SANDBOX_DENIED'
   | 'FS_IO_ERROR'
   | 'FS_STALE_VERSION'
   | 'FS_NOT_OBSERVED'
   | 'FS_AMBIGUOUS_EDIT'
   | 'FS_EDIT_NOT_FOUND'
   | 'FS_ABORTED'
+  | 'FS_PATCH_MISMATCH'
+  | 'FS_SAME_TARGET'
+  | 'FS_ALREADY_EXISTS'
 
 /** Failure raised by an operation, carrying the wire error code. */
 export class NodeOpError extends Error {
@@ -143,6 +147,34 @@ export interface NodeFsEditRequest {
 export type NodeFsWriteIntent =
   | { kind: 'createIfAbsent' }
   | { kind: 'replaceIfVersion'; version: string }
+
+/** Outcome of a guarded delete; mirrors `FsDeleteOutcome`. */
+export interface NodeFsDeleteOutcome {
+  before: string | null
+}
+
+/** Outcome of a move; mirrors `FsMoveOutcome`. */
+export type NodeFsMoveOutcome =
+  | {
+      sourceBefore: string | null
+      destination: NodeFsWriteOutcome
+      sourceDeleted: true
+    }
+  | {
+      sourceBefore: string | null
+      destination: NodeFsWriteOutcome
+      sourceDeleted: false
+      sourceFailure: { code: string; message: string }
+    }
+
+/** One parsed hunk; mirrors `PatchHunk` in `@deepseek-ai/dsh-fs-patch`. */
+export interface NodePatchHunk {
+  lineNumber: number
+  context?: string
+  oldLines: string[]
+  newLines: string[]
+  isEndOfFile: boolean
+}
 
 // ── identity ────────────────────────────────────────────────────────────────
 
@@ -363,6 +395,50 @@ export async function readBytes(targetKey: string, displayPath: string, maxBytes
   return raw
 }
 
+/**
+ * Read one bounded byte window `[offset, offset + length)` of a regular file.
+ *
+ * The window, not the file, is the bound: the handle is read in fixed-size
+ * chunks starting at `offset`, so a window at the end of a huge file never
+ * buffers the prefix it skipped. A window at or past EOF is empty.
+ * @param targetKey - the resolved target.
+ * @param displayPath - caller-facing path for error messages.
+ * @param offset - 0-based first byte.
+ * @param length - maximum byte count.
+ * @returns the window's bytes.
+ */
+export async function readByteRange(
+  targetKey: string,
+  displayPath: string,
+  offset: number,
+  length: number,
+): Promise<Uint8Array> {
+  if (!Number.isSafeInteger(offset) || offset < 0 || !Number.isSafeInteger(length) || length < 0) {
+    throw new NodeOpError('FS_IO_ERROR', `cannot read "${displayPath}": byte range must use non-negative integers`)
+  }
+  await requireRegularFile(targetKey, displayPath, 'read')
+  if (length === 0) return new Uint8Array(0)
+
+  const chunks: Buffer[] = []
+  let total = 0
+  let handle
+  try {
+    handle = await open(targetKey, 'r')
+    while (total < length) {
+      const chunk = Buffer.allocUnsafe(Math.min(64 * 1024, length - total))
+      const { bytesRead } = await handle.read(chunk, 0, chunk.length, offset + total)
+      if (bytesRead === 0) break
+      chunks.push(chunk.subarray(0, bytesRead))
+      total += bytesRead
+    }
+  } catch (error) {
+    throw classify(error)
+  } finally {
+    if (handle) { try { await handle.close() } catch { /* the read result or failure is what matters */ } }
+  }
+  return Buffer.concat(chunks, total)
+}
+
 // ── listing ─────────────────────────────────────────────────────────────────
 
 /**
@@ -428,7 +504,7 @@ export async function listDir(targetKey: string, displayPath: string): Promise<N
  */
 async function writeFileAtomic(
   targetKey: string,
-  content: string,
+  content: string | Uint8Array,
   mode: number | undefined,
   createIfAbsent: boolean,
 ): Promise<void> {
@@ -449,7 +525,8 @@ async function writeFileAtomic(
     await chmod(stagingDir, 0o700)
     handle = await open(tempPath, 'wx', 0o600)
     await handle.chmod(0o600)
-    await handle.writeFile(content, { encoding: 'utf8' })
+    if (typeof content === 'string') await handle.writeFile(content, { encoding: 'utf8' })
+    else await handle.writeFile(content)
     // Durability before publication: without the fsync a crash can leave the
     // renamed file present but empty.
     await handle.sync()
@@ -504,6 +581,36 @@ async function readDiffBasis(targetKey: string, maxBytes: number): Promise<strin
 }
 
 /**
+ * Probe a write target and enforce its optional intent guard.
+ *
+ * Used by text writes, byte writes, and a move's destination so the three
+ * cannot disagree about what `createIfAbsent` and `replaceIfVersion` mean.
+ * @param targetKey - the resolved target.
+ * @param displayPath - caller-facing path for error messages.
+ * @param expected - the guard, or undefined for an unconditional write.
+ * @returns the target's metadata before publication, or undefined when absent.
+ */
+async function prepareWriteTarget(
+  targetKey: string,
+  displayPath: string,
+  expected: NodeFsWriteIntent | undefined,
+): Promise<NodeFsInfo | undefined> {
+  const existing = await probe(targetKey)
+  if (existing && existing.type !== 'file') {
+    throw new NodeOpError('FS_NOT_REGULAR_FILE', `cannot write "${displayPath}": not a regular file`)
+  }
+  if (expected?.kind === 'replaceIfVersion') {
+    if (!existing) throw new NodeOpError('FS_STALE_VERSION', `cannot write "${displayPath}": file no longer exists`)
+    if (existing.version !== expected.version) {
+      throw new NodeOpError('FS_STALE_VERSION', `cannot write "${displayPath}": file changed since it was read`)
+    }
+  } else if (expected?.kind === 'createIfAbsent' && existing) {
+    throw new NodeOpError('FS_NOT_OBSERVED', `cannot overwrite existing "${displayPath}" without reading it first`)
+  }
+  return existing
+}
+
+/**
  * Create or replace a file under an optional guard, checking the guard on the
  * node immediately before publication.
  * @param targetKey - the resolved target.
@@ -523,19 +630,7 @@ export async function writeText(
   if (typeof content !== 'string') {
     throw new NodeOpError('FS_IO_ERROR', `cannot write "${displayPath}": content must be a string`)
   }
-  const existing = await probe(targetKey)
-  if (existing && existing.type !== 'file') {
-    throw new NodeOpError('FS_NOT_REGULAR_FILE', `cannot write "${displayPath}": not a regular file`)
-  }
-
-  if (expected?.kind === 'replaceIfVersion') {
-    if (!existing) throw new NodeOpError('FS_STALE_VERSION', `cannot write "${displayPath}": file no longer exists`)
-    if (existing.version !== expected.version) {
-      throw new NodeOpError('FS_STALE_VERSION', `cannot write "${displayPath}": file changed since it was read`)
-    }
-  } else if (expected?.kind === 'createIfAbsent' && existing) {
-    throw new NodeOpError('FS_NOT_OBSERVED', `cannot overwrite existing "${displayPath}" without reading it first`)
-  }
+  const existing = await prepareWriteTarget(targetKey, displayPath, expected)
 
   // Only worth reading a basis when this is an overwrite and the new content is
   // itself small enough that a contextual diff is plausible.
@@ -553,6 +648,37 @@ export async function writeText(
     version: after?.version ?? `missing:${targetKey}`,
     before,
     after: normalizeLineEndings(content),
+  }
+}
+
+/**
+ * Create or replace one file from exact bytes; no text decoding, no diff basis.
+ * @param targetKey - the resolved target.
+ * @param displayPath - caller-facing path for error messages.
+ * @param data - exact bytes to store.
+ * @param expected - the guard, or undefined for an unconditional write.
+ * @returns the operation and the version the write produced.
+ */
+export async function writeBytes(
+  targetKey: string,
+  displayPath: string,
+  data: Uint8Array,
+  expected: NodeFsWriteIntent | undefined,
+): Promise<{ operation: 'create' | 'update'; version: string }> {
+  if (!(data instanceof Uint8Array)) {
+    throw new NodeOpError('FS_IO_ERROR', `cannot write "${displayPath}": data must be bytes`)
+  }
+  const existing = await prepareWriteTarget(targetKey, displayPath, expected)
+  await writeFileAtomic(
+    targetKey,
+    data,
+    existing ? await modeOf(targetKey) : undefined,
+    expected?.kind === 'createIfAbsent',
+  )
+  const after = await probe(targetKey)
+  return {
+    operation: existing ? 'update' : 'create',
+    version: after?.version ?? `missing:${targetKey}`,
   }
 }
 
@@ -649,6 +775,172 @@ function applyLiteralEdit(
 }
 
 /**
+ * Require an existing regular file and enforce its optional version guard.
+ *
+ * Every mutation that starts from an existing file — edit, patch, delete, move
+ * source — reports absence or a stale token as `FS_STALE_VERSION`, matching the
+ * local backend's rule that a missing file is also a changed file.
+ * @param targetKey - the resolved target.
+ * @param displayPath - caller-facing path for error messages.
+ * @param verb - operation name for the failure message.
+ * @param expected - the version guard, or undefined.
+ * @returns the file's metadata.
+ */
+async function requireFileForMutation(
+  targetKey: string,
+  displayPath: string,
+  verb: string,
+  expected: { version: string } | undefined,
+): Promise<NodeFsInfo> {
+  const existing = await probe(targetKey)
+  if (!existing) {
+    throw new NodeOpError('FS_STALE_VERSION', `cannot ${verb} "${displayPath}": file changed since it was read`)
+  }
+  if (existing.type !== 'file') {
+    throw new NodeOpError('FS_NOT_REGULAR_FILE', `cannot ${verb} "${displayPath}": not a regular file`)
+  }
+  if (expected && existing.version !== expected.version) {
+    throw new NodeOpError('FS_STALE_VERSION', `cannot ${verb} "${displayPath}": file changed since it was read`)
+  }
+  return existing
+}
+
+/**
+ * Read a file as editable text: reject binary/NUL content, decode UTF-8, and
+ * report its LF-normalized content plus the line-ending style to restore.
+ * @param targetKey - the resolved target.
+ * @param displayPath - caller-facing path for error messages.
+ * @param verb - operation name for the failure message.
+ * @returns normalized content and its line-ending style.
+ */
+async function readTextForMutation(
+  targetKey: string,
+  displayPath: string,
+  verb: string,
+): Promise<{ content: string; style: 'LF' | 'CRLF' }> {
+  let raw: Buffer
+  try {
+    raw = await readFile(targetKey)
+  } catch (error) {
+    throw classify(error)
+  }
+  if (raw.includes(0)) throw binary(verb, displayPath)
+  const original = decodeUtf8(raw, verb, displayPath)
+  return { content: normalizeLineEndings(original), style: detectLineEndings(original) }
+}
+
+function boundedBasis(text: string, maxBytes: number): string | null {
+  return Buffer.byteLength(text, 'utf8') < maxBytes ? text : null
+}
+
+// The hunk matcher below follows `applyHunks` from `@deepseek-ai/dsh-fs-patch`
+// (Apache-2.0 portions; Copyright 2025 OpenAI, adapted from Codex rust-v0.158.0
+// NormalizeToLf behavior). It is embedded here because this module runs on a
+// remote machine with Node only and no @deepseek-ai packages.
+const WHITE_SPACE = /\p{White_Space}/u
+
+function trimWhitespace(value: string, leading: boolean): string {
+  let start = 0
+  let end = value.length
+  if (leading) {
+    while (start < end && WHITE_SPACE.test(value.charAt(start))) start++
+  }
+  while (end > start && WHITE_SPACE.test(value.charAt(end - 1))) end--
+  return value.slice(start, end)
+}
+
+function normalizePunctuation(value: string): string {
+  return trimWhitespace(value, true)
+    .replace(/[\u2010-\u2015\u2212]/gu, '-')
+    .replace(/[\u2018-\u201B]/gu, "'")
+    .replace(/[\u201C-\u201F]/gu, '"')
+    .replace(/[\u00A0\u2002-\u200A\u202F\u205F\u3000]/gu, ' ')
+}
+
+const PATCH_MATCH_PASSES = [
+  (value: string) => value,
+  (value: string) => trimWhitespace(value, false),
+  (value: string) => trimWhitespace(value, true),
+  normalizePunctuation,
+]
+
+function seekSequence(
+  lines: readonly string[],
+  pattern: readonly string[],
+  start: number,
+  eof: boolean,
+): number | undefined {
+  if (pattern.length === 0) return start
+  if (pattern.length > lines.length) return undefined
+  const last = lines.length - pattern.length
+  const first = eof ? last : start
+  for (const normalize of PATCH_MATCH_PASSES) {
+    const expected = pattern.map(normalize)
+    for (let index = first; index <= last; index++) {
+      if (expected.every((line, offset) => normalize(lines[index + offset] as string) === line)) return index
+    }
+  }
+  return undefined
+}
+
+/**
+ * Apply parsed hunks to LF-normalized text without I/O or input mutation.
+ * @param before - LF-normalized original text.
+ * @param hunks - ordered hunks from the host.
+ * @returns the new text, or the first unmatched hunk.
+ */
+function applyHunks(
+  before: string,
+  hunks: readonly NodePatchHunk[],
+): { ok: true; after: string } | { ok: false; hunkLineNumber: number; stage: 'context' | 'oldLines' } {
+  const original = before.split('\n')
+  if (original.at(-1) === '') original.pop()
+  const replacements: { start: number; oldLength: number; newLines: readonly string[] }[] = []
+  let lineIndex = 0
+
+  for (const hunk of hunks) {
+    if (hunk.context !== undefined) {
+      const found = seekSequence(original, [hunk.context], lineIndex, false)
+      if (found === undefined) {
+        return { ok: false, hunkLineNumber: hunk.lineNumber, stage: 'context' }
+      }
+      lineIndex = found + 1
+    }
+    if (hunk.oldLines.length === 0) {
+      const start = original.at(-1) === '' ? original.length - 1 : original.length
+      replacements.push({ start, oldLength: 0, newLines: hunk.newLines })
+      continue
+    }
+
+    let pattern = hunk.oldLines
+    let newLines = hunk.newLines
+    let found = seekSequence(original, pattern, lineIndex, hunk.isEndOfFile)
+    if (found === undefined && pattern.at(-1) === '') {
+      pattern = pattern.slice(0, -1)
+      if (newLines.at(-1) === '') newLines = newLines.slice(0, -1)
+      found = seekSequence(original, pattern, lineIndex, hunk.isEndOfFile)
+    }
+    if (found === undefined) {
+      return { ok: false, hunkLineNumber: hunk.lineNumber, stage: 'oldLines' }
+    }
+    replacements.push({ start: found, oldLength: pattern.length, newLines })
+    lineIndex = found + pattern.length
+  }
+
+  replacements.sort((left, right) => left.start - right.start)
+  let lines = original
+  for (const replacement of replacements.reverse()) {
+    lines = [
+      ...lines.slice(0, replacement.start),
+      ...replacement.newLines,
+      ...lines.slice(replacement.start + replacement.oldLength),
+    ]
+  }
+  if (lines.at(-1) !== '') lines.push('')
+  return { ok: true, after: lines.join('\n') }
+}
+
+/**
  * Apply a literal edit under an optional version guard.
  *
  * The guard is checked before matching so a stale read reports
@@ -700,6 +992,166 @@ export async function editText(
     before: normalized,
     after: edited.content,
   }
+}
+
+/**
+ * Apply ordered hunks under an optional version guard.
+ *
+ * The guard runs before matching so a stale file reports `FS_STALE_VERSION`
+ * rather than a mismatch, and an unmatched hunk reports `FS_PATCH_MISMATCH`.
+ * @param targetKey - the resolved target.
+ * @param displayPath - caller-facing path for error messages.
+ * @param hunks - ordered settled hunks from the host.
+ * @param expected - the version guard, or undefined.
+ * @returns the outcome, including the LF-normalized text on both sides.
+ */
+export async function patchText(
+  targetKey: string,
+  displayPath: string,
+  hunks: readonly NodePatchHunk[],
+  expected: { version: string } | undefined,
+): Promise<NodeFsEditOutcome> {
+  await requireFileForMutation(targetKey, displayPath, 'patch', expected)
+  const loaded = await readTextForMutation(targetKey, displayPath, 'patch')
+  const applied = applyHunks(loaded.content, hunks)
+  if (!applied.ok) {
+    throw new NodeOpError(
+      'FS_PATCH_MISMATCH',
+      `cannot patch "${displayPath}": hunk at patch line ${applied.hunkLineNumber} (${applied.stage}) does not match`,
+    )
+  }
+  await writeFileAtomic(
+    targetKey,
+    restoreLineEndings(applied.after, loaded.style),
+    await modeOf(targetKey),
+    false,
+  )
+  const after = await probe(targetKey)
+  return {
+    version: after?.version ?? `missing:${targetKey}`,
+    before: loaded.content,
+    after: applied.after,
+  }
+}
+
+/**
+ * Remove a regular file under an optional version guard.
+ * @param targetKey - the resolved file target.
+ * @param displayPath - caller-facing path for error messages.
+ * @param expected - the version guard, or undefined.
+ * @param diffBasisMaxBytes - exclusive cap on the returned LF-normalized basis.
+ * @returns the bounded removed content basis, or null.
+ */
+export async function deleteFile(
+  targetKey: string,
+  displayPath: string,
+  expected: { version: string } | undefined,
+  diffBasisMaxBytes = DEFAULT_DIFF_BASIS_MAX_BYTES,
+): Promise<NodeFsDeleteOutcome> {
+  await requireFileForMutation(targetKey, displayPath, 'delete', expected)
+  const before = await readDiffBasis(targetKey, diffBasisMaxBytes)
+  try {
+    await rm(targetKey)
+  } catch (error) {
+    const code = errnoOf(error)
+    if (code === 'EACCES' || code === 'EPERM') {
+      throw new NodeOpError(
+        'FS_PERMISSION_DENIED',
+        `cannot delete "${displayPath}": ${error instanceof Error ? error.message : String(error)}`,
+        { cause: error },
+      )
+    }
+    throw new NodeOpError(
+      'FS_IO_ERROR',
+      `cannot delete "${displayPath}": ${error instanceof Error ? error.message : String(error)}`,
+      { cause: error },
+    )
+  }
+  return { before }
+}
+
+/**
+ * Publish the source text (optionally patched) at the destination, then remove
+ * the source. A destination that published while the source remains is a final
+ * outcome with `sourceDeleted: false`, not a thrown failure.
+ * @param sourceKey - the resolved source path.
+ * @param sourceDisplay - caller-facing source path.
+ * @param destinationKey - the resolved destination path.
+ * @param destinationDisplay - caller-facing destination path.
+ * @param options - optional hunks and source/destination guards.
+ * @param diffBasisMaxBytes - exclusive cap on each returned text basis.
+ * @returns the move outcome.
+ */
+export async function moveFile(
+  sourceKey: string,
+  sourceDisplay: string,
+  destinationKey: string,
+  destinationDisplay: string,
+  options: {
+    hunks?: readonly NodePatchHunk[]
+    expectedSource?: { version: string }
+    expectedDestination?: NodeFsWriteIntent
+  },
+  diffBasisMaxBytes = DEFAULT_DIFF_BASIS_MAX_BYTES,
+): Promise<NodeFsMoveOutcome> {
+  if (sourceKey === destinationKey) {
+    throw new NodeOpError('FS_SAME_TARGET', `cannot move "${sourceDisplay}" to itself`)
+  }
+  await requireFileForMutation(sourceKey, sourceDisplay, 'move', options.expectedSource)
+  const destinationBefore = await prepareWriteTarget(
+    destinationKey,
+    destinationDisplay,
+    options.expectedDestination,
+  )
+  const loaded = await readTextForMutation(sourceKey, sourceDisplay, 'move')
+  let after = loaded.content
+  if (options.hunks !== undefined) {
+    const applied = applyHunks(loaded.content, options.hunks)
+    if (!applied.ok) {
+      throw new NodeOpError(
+        'FS_PATCH_MISMATCH',
+        `cannot patch "${sourceDisplay}": hunk at patch line ${applied.hunkLineNumber} (${applied.stage}) does not match`,
+      )
+    }
+    after = applied.after
+  }
+
+  const stored = restoreLineEndings(after, loaded.style)
+  const before = destinationBefore !== undefined && Buffer.byteLength(stored, 'utf8') < diffBasisMaxBytes
+    ? await readDiffBasis(destinationKey, diffBasisMaxBytes)
+    : null
+  await writeFileAtomic(
+    destinationKey,
+    stored,
+    await modeOf(sourceKey),
+    options.expectedDestination?.kind === 'createIfAbsent',
+  )
+  const afterInfo = await probe(destinationKey)
+  const destination: NodeFsWriteOutcome = {
+    operation: destinationBefore ? 'update' : 'create',
+    version: afterInfo?.version ?? `missing:${destinationKey}`,
+    before,
+    after,
+  }
+
+  const sourceBefore = boundedBasis(loaded.content, diffBasisMaxBytes)
+  try {
+    await rm(sourceKey)
+  } catch (error) {
+    const code = errnoOf(error) === 'EACCES' || errnoOf(error) === 'EPERM'
+      ? 'FS_PERMISSION_DENIED'
+      : 'FS_IO_ERROR'
+    return {
+      sourceBefore,
+      destination,
+      sourceDeleted: false,
+      sourceFailure: {
+        code,
+        message: `cannot delete "${sourceDisplay}": ${error instanceof Error ? error.message : String(error)}`,
+      },
+    }
+  }
+  return { sourceBefore, destination, sourceDeleted: true }
 }
 
 // ── containment ─────────────────────────────────────────────────────────────

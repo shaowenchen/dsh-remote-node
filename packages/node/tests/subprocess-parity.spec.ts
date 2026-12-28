@@ -122,6 +122,14 @@ describe('ctx.subprocess parity: the remote world behaves like the local one', (
     assert.ok(nodePath.endsWith('/sh'), `node resolved ${nodePath}`)
   })
 
+  it('reports the same terminal environment', async () => {
+    const [localEnv, nodeEnv] = await Promise.all([
+      local.terminalEnvironment(),
+      node.terminalEnvironment(),
+    ])
+    assert.deepEqual(nodeEnv, localEnv)
+  })
+
   it('runs a command and reports the same exit code and output', async () => {
     const spec = {
       argv: ['/bin/sh', '-c', 'printf "%s" "same-text"; exit 7'],
@@ -204,6 +212,51 @@ describe('ctx.subprocess parity: the remote world behaves like the local one', (
     await Promise.all([localHandle.done, nodeHandle.done])
     assert.equal(collectedText(nodeHandle, 'stdout'), collectedText(localHandle, 'stdout'))
     assert.equal(collectedText(nodeHandle, 'stdout'), 'got:ping')
+  })
+
+  it('exposes the requested control channel in both worlds', async () => {
+    // PTC's worker speaks its RPC over the inherited fd-7 control pipe instead
+    // of stdin/stdout. A provider that silently drops `stdio.control` passes
+    // typecheck and then breaks every PTC launch with "did not supply the
+    // requested control and output pipes".
+    const script = [
+      "const { Socket } = require('node:net')",
+      'const s = new Socket({ fd: 7, readable: true, writable: true, allowHalfOpen: true })',
+      "let data = ''",
+      "s.on('data', (chunk) => {",
+      "  data += chunk.toString('utf8')",
+      "  if (data.includes('\\n')) s.end('echo:' + data)",
+      '})',
+    ].join(';')
+    const spec = {
+      argv: [process.execPath, '-e', script],
+      cwd: world,
+      stdio: {
+        stdin: 'ignore' as const,
+        stdout: { maxBytes: 65536 },
+        stderr: { maxBytes: 65536 },
+        control: 'pipe' as const,
+      },
+      graceMs: 2000,
+    }
+    const localHandle = local.spawn(spec)
+    const nodeHandle = node.spawn(spec)
+    const exchange = (handle: SubprocessHandle): Promise<string> => new Promise((resolve, reject) => {
+      const control = handle.control
+      assert.ok(control, 'the handle must expose the requested control channel')
+      let data = ''
+      control.on('data', (chunk) => {
+        data += chunk.toString('utf8')
+        if (data.includes('echo:ping')) resolve(data)
+      })
+      control.on('error', reject)
+      control.write('ping\n')
+      setTimeout(() => reject(new Error('control echo timed out')), 5000).unref?.()
+    })
+    const [localText, nodeText] = await Promise.all([exchange(localHandle), exchange(nodeHandle)])
+    assert.equal(nodeText, localText)
+    assert.equal(nodeText, 'echo:ping\n')
+    await Promise.all([localHandle.done, nodeHandle.done])
   })
 
   it('runs a piped stdout as a raw stream in both worlds', async () => {
@@ -359,5 +412,22 @@ describe('spawnTerminal parity: a real terminal in both worlds', () => {
         return true
       },
     )
+  })
+
+  it('resizes a terminal and observes activity in the node world', async () => {
+    const caps = registry.current?.capabilities ?? []
+    if (!caps.includes('tty.open')) return
+
+    const terminal = await node.spawnTerminal({
+      argv: ['/bin/sh'], cwd: world, rows: 24, cols: 80, graceMs: 2000,
+    })
+    await terminal.resize(100, 30)
+    const first = await terminal.inspectActivity()
+    assert.ok(['idle', 'busy', 'unknown'].includes(first.state))
+    assert.equal(typeof first.revision, 'number')
+    await terminal.write('printf "ACTIVITY\\n"\n')
+    const second = await terminal.inspectActivity()
+    assert.ok(second.revision >= first.revision)
+    await terminal.terminate()
   })
 })

@@ -26,7 +26,7 @@
  * @module @shaowenchen/dsh-remote-node-agent
  */
 
-import { hostname, platform, arch, homedir } from 'node:os'
+import { hostname, platform, arch, homedir, userInfo } from 'node:os'
 import { mkdir, stat } from 'node:fs/promises'
 import { WebSocket } from 'ws'
 import {
@@ -46,13 +46,18 @@ import {
 import {
   NodeOpError,
   containsPath,
+  deleteFile,
   editText,
   listDir,
   lstatPath,
+  moveFile,
+  patchText,
   readBytes,
+  readByteRange,
   readText,
   resolveTarget,
   statTarget,
+  writeBytes,
   writeText,
 } from './fs-ops.ts'
 import {
@@ -141,11 +146,17 @@ function implementedOperations(): string[] {
     'fs.readText',
     'fs.streamText',
     'fs.readBytes',
+    'fs.readByteRange',
     'fs.writeText',
+    'fs.writeBytes',
     'fs.editText',
+    'fs.patchText',
+    'fs.deleteFile',
+    'fs.moveFile',
     'fs.list',
     'fs.contains',
     'fs.paths',
+    'proc.env',
     'proc.resolve',
     'proc.spawn',
     'proc.read',
@@ -153,7 +164,10 @@ function implementedOperations(): string[] {
     'proc.wait',
   ]
   if (ptyAvailable()) {
-    operations.push('tty.open', 'tty.write', 'tty.resize', 'tty.signal', 'tty.inspect', 'tty.wait', 'tty.close')
+    operations.push(
+      'tty.open', 'tty.write', 'tty.resize', 'tty.signal', 'tty.inspect',
+      'tty.activity', 'tty.wait', 'tty.close',
+    )
   }
   return operations
 }
@@ -284,6 +298,15 @@ class World implements LiveHandles {
   readonly stdinStreams = new Map<number, number>()
 
   /**
+   * The process each control-bearing stream writes to.
+   *
+   * A `proc.spawn` with `stdin: 'pipe'` uses the stdin channel above; a
+   * requested control pipe uses this one, so a duplex control frame is never
+   * mistaken for stdin bytes.
+   */
+  readonly controlStreams = new Map<number, number>()
+
+  /**
    * Which stream carries each live pipe-mode output channel.
    *
    * A `pipe`-mode stdout/stderr is handed to the caller as a raw `Readable`, so
@@ -351,6 +374,16 @@ class World implements LiveHandles {
       case 'fs.readBytes':
         return { result: await readBytes(targetKey as never, displayPath as never, Number(a['maxBytes'])) }
 
+      case 'fs.readByteRange':
+        return {
+          result: await readByteRange(
+            targetKey as never,
+            displayPath as never,
+            Number(a['offset']),
+            Number(a['length']),
+          ),
+        }
+
       case 'fs.list':
         return { result: await listDir(targetKey as never, displayPath as never) }
 
@@ -364,6 +397,16 @@ class World implements LiveHandles {
           ),
         }
 
+      case 'fs.writeBytes':
+        return {
+          result: await writeBytes(
+            targetKey as never,
+            displayPath as never,
+            Buffer.from(String(a['dataBase64']), 'base64'),
+            a['expected'] as never,
+          ),
+        }
+
       case 'fs.editText':
         return {
           result: await editText(
@@ -371,6 +414,36 @@ class World implements LiveHandles {
             displayPath as never,
             a['edit'] as never,
             a['expected'] as never,
+          ),
+        }
+
+      case 'fs.patchText':
+        return {
+          result: await patchText(
+            targetKey as never,
+            displayPath as never,
+            a['hunks'] as never,
+            a['expected'] as never,
+          ),
+        }
+
+      case 'fs.deleteFile':
+        return {
+          result: await deleteFile(
+            targetKey as never,
+            displayPath as never,
+            a['expected'] as never,
+          ),
+        }
+
+      case 'fs.moveFile':
+        return {
+          result: await moveFile(
+            a['sourceKey'] as never,
+            a['sourceDisplay'] as never,
+            a['destinationKey'] as never,
+            a['destinationDisplay'] as never,
+            a['options'] as never,
           ),
         }
 
@@ -389,6 +462,19 @@ class World implements LiveHandles {
         }
 
       // ── processes ──
+      case 'proc.env': {
+        const windows = process.platform === 'win32'
+        const defaultShell = windows
+          ? (process.env['ComSpec'] || undefined)
+          : (process.env['SHELL'] || userInfo().shell || undefined)
+        return {
+          result: {
+            platform: windows ? 'windows' : 'posix',
+            ...defaultShell !== undefined ? { defaultShell } : {},
+          },
+        }
+      }
+
       case 'proc.resolve':
         return { result: await resolveExecutable(a['command'] as never, a['env'] as never) }
 
@@ -400,12 +486,20 @@ class World implements LiveHandles {
           // caller as a raw `Readable`. Collect-mode bytes are NOT forwarded:
           // they stay in the node's window for offset-addressed `proc.read`.
           (which, bytes) => {
-            const kind: PayloadKind = which === 'stdout' ? 'stdout' : 'stderr'
+            const kind: PayloadKind = which === 'stdout'
+              ? 'stdout'
+              : which === 'stderr' ? 'stderr' : 'control'
             emit(handle.pid, kind, bytes)
           },
         )
         this.procs.set(handle.pid, handle)
         if (handle.stdin !== undefined) this.stdinStreams.set(streamId, handle.pid)
+        if (handle.control !== undefined) {
+          this.controlStreams.set(streamId, handle.pid)
+          // Control output rides the same multiplexed stream as stdout/stderr,
+          // so the sink needs its `pid:kind` mapping just like those channels.
+          this.pipeStreams.set(`${handle.pid}:control`, streamId)
+        }
         // The stream ids a pipe-mode channel travels on, so the sink knows where
         // to put the frames it forwards.
         const piped: PayloadKind[] = []
@@ -414,12 +508,14 @@ class World implements LiveHandles {
           if (stdio.stdout === 'pipe') piped.push('stdout')
           if (stdio.stderr === 'pipe') piped.push('stderr')
         }
-        for (const kind of piped) this.pipeStreams.set(`${handle.pid}:${kind}`, streamId)
+        const streamed: PayloadKind[] = [...piped]
+        if (handle.control !== undefined) streamed.push('control')
+        for (const kind of streamed) this.pipeStreams.set(`${handle.pid}:${kind}`, streamId)
         // A pipe-mode stream also ends when the process exits, so the reader
         // terminates on the real event rather than on the outcome.
-        if (piped.length > 0) {
+        if (streamed.length > 0) {
           void handle.done.then(() => {
-            for (const kind of piped) {
+            for (const kind of streamed) {
               const stream = this.pipeStreams.get(`${handle.pid}:${kind}`)
               if (stream === undefined) continue
               this.pipeStreams.delete(`${handle.pid}:${kind}`)
@@ -440,7 +536,7 @@ class World implements LiveHandles {
               stderr: handle.collected.stderr !== undefined,
             },
           },
-          payloadKind: piped.length > 0 ? piped[0] : undefined,
+          payloadKind: piped.length > 0 ? piped[0] : handle.control !== undefined ? 'control' : undefined,
         }
       }
 
@@ -532,6 +628,12 @@ class World implements LiveHandles {
         return { result: { processGroupId: handle.pid, inputWaiting: false } }
       }
 
+      case 'tty.activity': {
+        const handle = this.ttys.get(Number(a['pid']))
+        if (!handle) throw new NodeOpError('not-found', `unknown terminal ${String(a['pid'])}`)
+        return { result: handle.inspectActivity() }
+      }
+
       case 'tty.wait': {
         const handle = this.ttys.get(Number(a['pid']))
         if (!handle) throw new NodeOpError('not-found', `unknown terminal ${String(a['pid'])}`)
@@ -563,12 +665,25 @@ class World implements LiveHandles {
     this.procs.get(pid)?.stdin?.write(Buffer.from(bytes))
   }
 
+  /**
+   * Write bytes to one live process's control channel.
+   * @param pid - the process to write to.
+   * @param bytes - the bytes to deliver.
+   */
+  writeControl(pid: number, bytes: Uint8Array): void {
+    this.procs.get(pid)?.control?.write(Buffer.from(bytes))
+  }
+
   /** Reap every process and terminal this world still owns. */
   async reapAll(): Promise<void> {
     for (const handle of this.procs.values()) handle.terminate()
     for (const handle of this.ttys.values()) await handle.terminate()
     this.procs.clear()
     this.ttys.clear()
+    this.stdinStreams.clear()
+    this.controlStreams.clear()
+    this.pipeStreams.clear()
+    this.ttyStreams.clear()
   }
 }
 
@@ -773,6 +888,7 @@ export class NodeAgent {
       // not a reason to kill the user's shell.
       this.world.ttyStreams.clear()
       this.world.stdinStreams.clear()
+      this.world.controlStreams.clear()
       this.world.pipeStreams.clear()
       if (this.opts.onDisconnect === 'terminate') void this.world.reapAll()
       // A connection that reached `open` and then dropped is a plain
@@ -826,6 +942,12 @@ export class NodeAgent {
       const streamId = bytes.readUInt32BE(0)
       const pid = this.world.stdinStreams.get(streamId)
       if (pid !== undefined) this.world.writeStdin(pid, payload)
+    } else if (kind === PAYLOAD_KIND.control) {
+      // The separate byte-mode duplex channel requested by `stdio.control`.
+      // It is keyed by the stream that opened the process, exactly like stdin.
+      const streamId = bytes.readUInt32BE(0)
+      const pid = this.world.controlStreams.get(streamId)
+      if (pid !== undefined) this.world.writeControl(pid, payload)
     }
   }
 
@@ -925,6 +1047,7 @@ export class NodeAgent {
           if (streamId === frame.streamId) this.world.ttyStreams.delete(pid)
         }
         this.world.stdinStreams.delete(frame.streamId)
+        this.world.controlStreams.delete(frame.streamId)
         return
     }
   }

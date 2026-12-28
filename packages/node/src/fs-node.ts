@@ -40,13 +40,16 @@ import {
   FsError,
   FsTargetKey,
   FsVersion,
+  type FsDeleteOutcome,
   type FsDirEntry,
   type FsEditOutcome,
   type FsEditRequest,
   type FsErrorCode,
   type FsInfo,
+  type FsMoveOutcome,
   type FsPathInfo,
   type FsTarget,
+  type FsWriteBytesOutcome,
   type FsWriteIntent,
   type FsWriteOutcome,
 } from '@deepseek-ai/dsh-fs'
@@ -97,6 +100,16 @@ function asFsError(error: unknown, what: string): FsError {
   }
   const message = error instanceof Error ? error.message : String(error)
   return new FsError(`cannot ${what}: ${message}`, 'FS_IO_ERROR', { cause: error })
+}
+
+/** One JSON-safe byte payload, as `JSON.stringify` writes a Buffer. */
+type WireBytes = Uint8Array | { type: 'Buffer'; data: number[] } | string
+
+/** Rebuild bytes carried over the JSON protocol. */
+function toBytes(raw: WireBytes): Uint8Array {
+  if (raw instanceof Uint8Array) return raw
+  if (typeof raw === 'string') return new TextEncoder().encode(raw)
+  return Uint8Array.from(raw.data)
 }
 
 /**
@@ -373,7 +386,7 @@ export class NodeFileSystem extends FileSystem {
    * @returns the raw content.
    */
   async readBytes(target: FsTarget, signal: AbortSignal | undefined, maxBytes: number): Promise<Uint8Array> {
-    const raw = await this.call<Uint8Array | { type: 'Buffer'; data: number[] } | string>(
+    const raw = await this.call<WireBytes>(
       'fs.readBytes',
       { targetKey: String(target.targetKey), displayPath: target.displayPath, maxBytes },
       'read',
@@ -381,9 +394,33 @@ export class NodeFileSystem extends FileSystem {
     )
     // Binary frames would carry this ideally; until then it travels as JSON, so
     // accept the shapes JSON can produce and rebuild the bytes.
-    if (raw instanceof Uint8Array) return raw
-    if (typeof raw === 'string') return new TextEncoder().encode(raw)
-    return Uint8Array.from(raw.data)
+    return toBytes(raw)
+  }
+
+  /**
+   * Read one bounded byte window of a regular file.
+   * @param target - the resolved target.
+   * @param range - 0-based offset and maximum length.
+   * @param signal - aborts the round-trip.
+   * @returns the window's bytes.
+   */
+  async readByteRange(
+    target: FsTarget,
+    range: { offset: number; length: number },
+    signal?: AbortSignal,
+  ): Promise<Uint8Array> {
+    const raw = await this.call<WireBytes>(
+      'fs.readByteRange',
+      {
+        targetKey: String(target.targetKey),
+        displayPath: target.displayPath,
+        offset: range.offset,
+        length: range.length,
+      },
+      'read',
+      signal,
+    )
+    return toBytes(raw)
   }
 
   /**
@@ -464,6 +501,42 @@ export class NodeFileSystem extends FileSystem {
   }
 
   /**
+   * Atomically create or replace one file from exact bytes.
+   * @param target - the resolved target.
+   * @param data - the exact bytes to store.
+   * @param expected - the write intent guarding the write.
+   * @param signal - aborts before publication.
+   * @param sandboxPolicy - accepted and ignored; see the class note on
+   *   `sandboxMode`.
+   * @returns the outcome, including the version the write produced.
+   */
+  async writeBytes(
+    target: FsTarget,
+    data: Uint8Array,
+    expected?: FsWriteIntent,
+    signal?: AbortSignal,
+    sandboxPolicy?: unknown,
+  ): Promise<FsWriteBytesOutcome> {
+    void sandboxPolicy
+    const outcome = await this.call<{ operation: 'create' | 'update'; version: string }>(
+      'fs.writeBytes',
+      {
+        targetKey: String(target.targetKey),
+        displayPath: target.displayPath,
+        dataBase64: Buffer.from(data).toString('base64'),
+        expected: expected
+          ? expected.kind === 'createIfAbsent'
+            ? { kind: 'createIfAbsent' }
+            : { kind: 'replaceIfVersion', version: String(expected.version) }
+          : undefined,
+      },
+      'write',
+      signal,
+    )
+    return { operation: outcome.operation, version: FsVersion(outcome.version) }
+  }
+
+  /**
    * Atomically edit literal text under an optional version guard.
    * @param target - the resolved target.
    * @param edit - the literal search/replace request.
@@ -500,6 +573,145 @@ export class NodeFileSystem extends FileSystem {
       version: FsVersion(outcome.version),
       before: outcome.before,
       after: outcome.after,
+    }
+  }
+
+  /**
+   * Atomically apply parsed hunks under an optional version guard.
+   * @param target - the resolved target.
+   * @param hunks - ordered hunks from the patch parser.
+   * @param expected - the version guard.
+   * @param signal - aborts before publication.
+   * @param sandboxPolicy - accepted and ignored; see the class note on
+   *   `sandboxMode`.
+   * @returns the outcome, including the LF-normalized text on both sides.
+   */
+  async patchText(
+    target: FsTarget,
+    hunks: Parameters<FileSystem['patchText']>[1],
+    expected?: { version: FsVersion },
+    signal?: AbortSignal,
+    sandboxPolicy?: unknown,
+  ): Promise<FsEditOutcome> {
+    void sandboxPolicy
+    const outcome = await this.call<{ version: string; before: string; after: string }>(
+      'fs.patchText',
+      {
+        targetKey: String(target.targetKey),
+        displayPath: target.displayPath,
+        hunks,
+        expected: expected ? { version: String(expected.version) } : undefined,
+      },
+      'patch',
+      signal,
+    )
+    return {
+      version: FsVersion(outcome.version),
+      before: outcome.before,
+      after: outcome.after,
+    }
+  }
+
+  /**
+   * Remove a regular file under an optional version guard.
+   * @param target - the resolved file target.
+   * @param expected - the version guard.
+   * @param signal - aborts before removal.
+   * @param sandboxPolicy - accepted and ignored; see the class note on
+   *   `sandboxMode`.
+   * @returns the bounded removed text basis, or null.
+   */
+  async deleteFile(
+    target: FsTarget,
+    expected?: { version: FsVersion },
+    signal?: AbortSignal,
+    sandboxPolicy?: unknown,
+  ): Promise<FsDeleteOutcome> {
+    void sandboxPolicy
+    return await this.call<FsDeleteOutcome>(
+      'fs.deleteFile',
+      {
+        targetKey: String(target.targetKey),
+        displayPath: target.displayPath,
+        expected: expected ? { version: String(expected.version) } : undefined,
+      },
+      'delete',
+      signal,
+    )
+  }
+
+  /**
+   * Publish the source text (optionally patched) at the destination, then
+   * remove the source. Source-removal failure is reported in the outcome
+   * rather than thrown, because the destination is already published.
+   * @param source - the resolved source target.
+   * @param destination - the resolved destination target.
+   * @param options - optional hunks and source/destination guards.
+   * @param signal - aborts before publication.
+   * @param sandboxPolicy - accepted and ignored; see the class note on
+   *   `sandboxMode`.
+   * @returns the move outcome.
+   */
+  async moveFile(
+    source: FsTarget,
+    destination: FsTarget,
+    options: Parameters<FileSystem['moveFile']>[2],
+    signal?: AbortSignal,
+    sandboxPolicy?: unknown,
+  ): Promise<FsMoveOutcome> {
+    void sandboxPolicy
+    const outcome = await this.call<{
+      sourceBefore: string | null
+      destination: { operation: 'create' | 'update'; version: string; before: string | null; after: string }
+      sourceDeleted: boolean
+      sourceFailure?: { code: string; message: string }
+    }>(
+      'fs.moveFile',
+      {
+        sourceKey: String(source.targetKey),
+        sourceDisplay: source.displayPath,
+        destinationKey: String(destination.targetKey),
+        destinationDisplay: destination.displayPath,
+        options: {
+          ...options.hunks !== undefined ? { hunks: options.hunks } : {},
+          ...options.expectedSource !== undefined
+            ? { expectedSource: { version: String(options.expectedSource.version) } }
+            : {},
+          ...options.expectedDestination !== undefined
+            ? {
+                expectedDestination: options.expectedDestination.kind === 'createIfAbsent'
+                  ? { kind: 'createIfAbsent' as const }
+                  : {
+                      kind: 'replaceIfVersion' as const,
+                      version: String(options.expectedDestination.version),
+                    },
+              }
+            : {},
+        },
+      },
+      'move',
+      signal,
+    )
+    const destinationOutcome: FsWriteOutcome = {
+      operation: outcome.destination.operation,
+      version: FsVersion(outcome.destination.version),
+      before: outcome.destination.before,
+      after: outcome.destination.after,
+    }
+    if (outcome.sourceDeleted) {
+      return {
+        sourceBefore: outcome.sourceBefore,
+        destination: destinationOutcome,
+        sourceDeleted: true,
+      }
+    }
+    return {
+      sourceBefore: outcome.sourceBefore,
+      destination: destinationOutcome,
+      sourceDeleted: false,
+      sourceFailure: outcome.sourceFailure === undefined
+        ? { code: 'FS_IO_ERROR', message: 'source removal failed without a reason' }
+        : { code: outcome.sourceFailure.code as FsErrorCode, message: outcome.sourceFailure.message },
     }
   }
 }

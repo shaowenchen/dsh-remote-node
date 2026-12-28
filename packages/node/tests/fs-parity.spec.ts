@@ -315,6 +315,93 @@ describe('ctx.fs parity: the remote world behaves like the local one', () => {
     assert.equal(await codeOf(() => node.readBytes(nt, undefined, 10)), 'FS_TOO_LARGE')
   })
 
+  it('reads bounded byte windows and writes exact bytes like the local backend', async () => {
+    await writeFile(join(world, 'bytes.bin'), Buffer.from('0123456789abcdef'))
+    const [lt, nt] = await Promise.all([
+      local.resolve('bytes.bin'), node.resolve('bytes.bin'),
+    ])
+    const [lb, nb] = await Promise.all([
+      local.readByteRange(lt, { offset: 4, length: 5 }),
+      node.readByteRange(nt, { offset: 4, length: 5 }),
+    ])
+    assert.deepEqual(Buffer.from(nb), Buffer.from(lb))
+    assert.equal(Buffer.from(nb).toString('utf8'), '45678')
+    // A window at or past EOF is empty in both worlds.
+    const [le, ne] = await Promise.all([
+      local.readByteRange(lt, { offset: 100, length: 5 }),
+      node.readByteRange(nt, { offset: 100, length: 5 }),
+    ])
+    assert.equal(le.length, 0)
+    assert.equal(ne.length, 0)
+
+    const bytes = Uint8Array.from([0, 1, 2, 255])
+    const [lwt, nwt] = await Promise.all([
+      local.resolve('wb-local.bin'), node.resolve('wb-node.bin'),
+    ])
+    await Promise.all([
+      local.writeBytes(lwt, bytes, { kind: 'createIfAbsent' }),
+      node.writeBytes(nwt, bytes, { kind: 'createIfAbsent' }),
+    ])
+    assert.deepEqual(await readFile(join(world, 'wb-local.bin')), Buffer.from(bytes))
+    assert.deepEqual(await readFile(join(world, 'wb-node.bin')), Buffer.from(bytes))
+  })
+
+  it('patches text and reports a mismatch with the same code', async () => {
+    const content = 'one\ntwo\nthree\n'
+    await writeFile(join(world, 'p-local.txt'), content)
+    await writeFile(join(world, 'p-node.txt'), content)
+    const [lt, nt] = await Promise.all([
+      local.resolve('p-local.txt'), node.resolve('p-node.txt'),
+    ])
+    const hunks = [{ lineNumber: 1, oldLines: ['two'], newLines: ['TWO'], isEndOfFile: false }]
+    const [lp, np] = await Promise.all([local.patchText(lt, hunks), node.patchText(nt, hunks)])
+    assert.equal(np.before, lp.before)
+    assert.equal(np.after, lp.after)
+    assert.equal(np.after, 'one\nTWO\nthree\n')
+
+    const mismatch = [{ lineNumber: 1, oldLines: ['absent'], newLines: ['x'], isEndOfFile: false }]
+    assert.equal(
+      await codeOf(() => local.patchText(lt, mismatch)),
+      await codeOf(() => node.patchText(nt, mismatch)),
+    )
+    assert.equal(await codeOf(() => node.patchText(nt, mismatch)), 'FS_PATCH_MISMATCH')
+  })
+
+  it('deletes and moves files with the same observable outcomes', async () => {
+    await writeFile(join(world, 'd-local.txt'), 'delete-me\n')
+    await writeFile(join(world, 'd-node.txt'), 'delete-me\n')
+    const [ld, nd] = await Promise.all([
+      local.resolve('d-local.txt'), node.resolve('d-node.txt'),
+    ])
+    const [ldeleted, ndeleted] = await Promise.all([local.deleteFile(ld), node.deleteFile(nd)])
+    assert.equal(ndeleted.before, ldeleted.before)
+    assert.equal(ndeleted.before, 'delete-me\n')
+
+    await writeFile(join(world, 'm-local.txt'), 'move-me\n')
+    await writeFile(join(world, 'm-node.txt'), 'move-me\n')
+    const [lmSource, nmSource] = await Promise.all([
+      local.resolve('m-local.txt'), node.resolve('m-node.txt'),
+    ])
+    const [lmDest, nmDest] = await Promise.all([
+      local.resolve('m-local-out.txt'), node.resolve('m-node-out.txt'),
+    ])
+    const [lm, nm] = await Promise.all([
+      local.moveFile(lmSource, lmDest, {}),
+      node.moveFile(nmSource, nmDest, {}),
+    ])
+    assert.equal(nm.sourceDeleted, true)
+    assert.equal(nm.sourceBefore, lm.sourceBefore)
+    assert.equal(nm.destination.operation, lm.destination.operation)
+    assert.equal(nm.destination.after, lm.destination.after)
+    assert.equal(await readFile(join(world, 'm-node-out.txt'), 'utf8'), 'move-me\n')
+
+    assert.equal(
+      await codeOf(() => local.moveFile(lmDest, lmDest, {})),
+      await codeOf(() => node.moveFile(nmDest, nmDest, {})),
+    )
+    assert.equal(await codeOf(() => node.moveFile(nmDest, nmDest, {})), 'FS_SAME_TARGET')
+  })
+
   it('agrees on lstat for a symlink', async () => {
     await writeFile(join(world, 'target.txt'), 'x')
     await symlink(join(world, 'target.txt'), join(world, 'link.txt'))

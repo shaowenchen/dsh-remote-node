@@ -135,6 +135,7 @@ export const PAYLOAD_KIND = {
   stdout: 1,
   stderr: 2,
   stdin: 3,
+  control: 4,
 } as const
 
 /** One payload channel name. */
@@ -249,12 +250,18 @@ export type NodeOperation =
   | 'fs.readText'
   | 'fs.streamText'
   | 'fs.readBytes'
+  | 'fs.readByteRange'
   | 'fs.writeText'
+  | 'fs.writeBytes'
   | 'fs.editText'
+  | 'fs.patchText'
+  | 'fs.deleteFile'
+  | 'fs.moveFile'
   | 'fs.list'
   | 'fs.contains'
   | 'fs.paths'
   // ── ordinary processes (ctx.subprocess.spawn) ──
+  | 'proc.env'
   | 'proc.resolve'
   | 'proc.spawn'
   | 'proc.read'
@@ -266,6 +273,7 @@ export type NodeOperation =
   | 'tty.resize'
   | 'tty.signal'
   | 'tty.inspect'
+  | 'tty.activity'
   | 'tty.wait'
   | 'tty.close'
 
@@ -339,6 +347,8 @@ export interface NodeStdio {
   stdin: 'ignore' | 'pipe' | { readonly data: string }
   stdout: NodeOutputMode
   stderr: NodeOutputMode
+  /** Request a separate byte-mode duplex channel on fd 7. */
+  control?: 'pipe'
 }
 
 /** `proc.resolve` arguments. */
@@ -400,6 +410,8 @@ export interface TtyOpenArgs {
   env?: Record<string, string>
   rows: number
   cols: number
+  /** Terminal emulation advertised to the child; defaults to xterm-256color. */
+  terminalType?: string
   graceMs: number
 }
 
@@ -427,6 +439,32 @@ export interface TtySignalArgs {
 export interface TtyForeground {
   processGroupId: number
   inputWaiting: boolean
+}
+
+/** `tty.activity` arguments. */
+export interface TtyActivityArgs {
+  pid: number
+}
+
+/** Terminal activity observation, mirroring `SubprocessTerminalActivity`. */
+export interface TtyActivity {
+  state: 'idle' | 'busy' | 'unknown'
+  revision: number
+}
+
+/** `proc.env` result, mirroring `SubprocessTerminalEnvironment`. */
+export interface ProcEnvironment {
+  platform: 'posix' | 'windows'
+  defaultShell?: string
+}
+
+/** One parsed hunk, mirroring `PatchHunk` in `@deepseek-ai/dsh-fs-patch`. */
+export interface NodePatchHunk {
+  lineNumber: number
+  context?: string
+  oldLines: string[]
+  newLines: string[]
+  isEndOfFile: boolean
 }
 
 // ── frames on the wire ──────────────────────────────────────────────────────

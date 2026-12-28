@@ -28,13 +28,20 @@ import { NodeError, NodeRegistry } from '../src/index.ts'
 type UpgradeHandler = (req: IncomingMessage, socket: Socket, head: Buffer) => void
 
 /** A stand-in for the webserver service the registry injects. */
-function fakeWebServer(): { service: unknown; upgrades: Map<string, UpgradeHandler> } {
+function fakeWebServer(): {
+  service: unknown
+  upgrades: Map<string, UpgradeHandler>
+  routes: Map<string, { path: string; handler: UpgradeHandler; auth?: unknown }>
+} {
   const upgrades = new Map<string, UpgradeHandler>()
+  const routes = new Map<string, { path: string; handler: UpgradeHandler; auth?: unknown }>()
   return {
     upgrades,
+    routes,
     service: {
-      registerUpgrade: (route: { path: string; handler: UpgradeHandler }) => {
+      registerUpgrade: (route: { path: string; handler: UpgradeHandler; auth?: unknown }) => {
         upgrades.set(route.path, route.handler)
+        routes.set(route.path, route)
         return () => { upgrades.delete(route.path) }
       },
     },
@@ -46,6 +53,7 @@ let fiber: Awaited<ReturnType<Context['plugin']>>
 let http: Server
 let port: number
 let upgrades: Map<string, UpgradeHandler>
+let routes: Map<string, { path: string; handler: UpgradeHandler; auth?: unknown }>
 /** A throwaway directory standing in for the remote machine's workspace. */
 let world: string
 /** Every upgraded socket, so teardown can force them shut. */
@@ -55,6 +63,7 @@ const sockets: Socket[] = []
 async function mount(cwd = '/srv/workspace', config: Record<string, unknown> = {}): Promise<void> {
   const fake = fakeWebServer()
   upgrades = fake.upgrades
+  routes = fake.routes
   ctx = new Context()
   // A Cordis service must be *provided* to exist; assigning the property is
   // refused by design.
@@ -126,6 +135,15 @@ async function registerNode(nodeId = 'build-01', protocolVersion = 1) {
 }
 
 describe('fail-closed: an absent node is never the host', () => {
+  it('registers the node channel as anonymous at the HTTP layer', async () => {
+    // A node authenticates with its protocol credential in the `hello` frame,
+    // which it can only send after the HTTP upgrade succeeds. DSH 0.4 defaults
+    // every route to authenticated, so this route must opt out or the node is
+    // refused before its credential is ever read.
+    await mount()
+    assert.equal(routes.get('/node/v1')?.auth, 'anonymous')
+  })
+
   it('refuses to open a stream when no node has registered', async () => {
     await mount()
     assert.equal(ctx.nodeRegistry.current, undefined)

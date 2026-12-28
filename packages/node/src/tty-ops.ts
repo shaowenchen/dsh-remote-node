@@ -103,6 +103,7 @@ export interface TtyHandle {
   write(data: string): void
   resize(rows: number, cols: number): void
   signalForeground(signal: string): number
+  inspectActivity(): { state: 'idle' | 'busy' | 'unknown'; revision: number }
   terminate(): Promise<void>
 }
 
@@ -117,6 +118,7 @@ export function openTerminal(spec: {
   env?: Record<string, string>
   rows: number
   cols: number
+  terminalType?: string
   graceMs: number
 }): TtyHandle {
   const pty = loadPty()
@@ -132,7 +134,7 @@ export function openTerminal(spec: {
   }
 
   const child = pty.spawn(file, args, {
-    name: 'xterm-256color',
+    name: spec.terminalType ?? 'xterm-256color',
     cols: spec.cols,
     rows: spec.rows,
     cwd: spec.cwd,
@@ -140,7 +142,9 @@ export function openTerminal(spec: {
   })
 
   const dataListeners = new Set<(chunk: Buffer) => void>()
+  let activityRevision = 0
   child.onData((data: string) => {
+    activityRevision += 1
     const bytes = Buffer.from(data, 'utf8')
     for (const listener of dataListeners) listener(bytes)
   })
@@ -153,6 +157,7 @@ export function openTerminal(spec: {
   child.onExit(({ exitCode, signal }) => {
     if (exited) return
     exited = true
+    activityRevision += 1
     resolveDone({
       exitCode: exitCode ?? null,
       // node-pty reports a signal as a number; the seam's vocabulary is a name.
@@ -185,8 +190,14 @@ export function openTerminal(spec: {
     pid: child.pid,
     onData: (listener) => { dataListeners.add(listener) },
     done,
-    write: (data) => { child.write(data) },
-    resize: (rows, cols) => { child.resize(cols, rows) },
+    write: (data) => {
+      activityRevision += 1
+      child.write(data)
+    },
+    resize: (rows, cols) => {
+      activityRevision += 1
+      child.resize(cols, rows)
+    },
     signalForeground: (signal) => {
       if (!TERMINAL_SIGNALS.has(signal)) {
         throw new NodeOpError('policy', `signal ${signal} is not permitted on a terminal`)
@@ -208,6 +219,12 @@ export function openTerminal(spec: {
       }
       return group
     },
+    inspectActivity: () => ({
+      // This substrate exposes no shell-prompt or job-table observation, so a
+      // running terminal reports `unknown` rather than inventing an idle fact.
+      state: exited ? 'idle' : 'unknown',
+      revision: activityRevision,
+    }),
     terminate: async () => {
       if (exited) return
       try {

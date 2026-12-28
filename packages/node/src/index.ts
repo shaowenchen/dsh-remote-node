@@ -106,8 +106,8 @@ export interface NodeStream {
   readonly result: Promise<unknown>
   /** Cancels the stream; the peer answers `op.error` code `cancelled`. */
   cancel(): void
-  /** Writes to the peer's stdin channel for this stream. */
-  write(bytes: Uint8Array): void
+  /** Writes to the peer's stdin or control channel for this stream. */
+  write(bytes: Uint8Array, kind?: 'stdin' | 'control'): void
 }
 
 /** Thrown by every registry failure that crosses to a caller. */
@@ -204,6 +204,9 @@ export class NodeRegistry extends Service {
       webCtx.effect(() => {
         const route: WebUpgradeRoute = {
           path: this.path,
+          // The node authenticates at the protocol level with its credential;
+          // keeping the HTTP upgrade anonymous lets it reach that handshake.
+          auth: 'anonymous',
           handler: (req, socket, head) => {
             server.handleUpgrade(req, socket as Duplex, head, (ws) => { this.adopt(ws) })
           },
@@ -262,9 +265,9 @@ export class NodeRegistry extends Service {
           socket.send(encodeControl({ type: 'op.cancel', streamId }))
         }
       },
-      write: (bytes: Uint8Array) => {
+      write: (bytes: Uint8Array, kind: 'stdin' | 'control' = 'stdin') => {
         if (this.socket === socket && socket.readyState === socket.OPEN) {
-          socket.send(encodePayload(streamId, 'stdin', bytes), { binary: true })
+          socket.send(encodePayload(streamId, kind, bytes), { binary: true })
         }
       },
     }

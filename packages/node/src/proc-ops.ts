@@ -32,11 +32,12 @@
  * @module @shaowenchen/dsh-remote-node-agent/proc-ops
  */
 
-import { spawn, spawnSync, type ChildProcess } from 'node:child_process'
+import { spawn, spawnSync, type ChildProcess, type StdioOptions } from 'node:child_process'
 import { createWriteStream, mkdtempSync, type WriteStream } from 'node:fs'
 import { access, constants } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { isAbsolute, join } from 'node:path'
+import type { Duplex } from 'node:stream'
 import { NodeOpError } from './fs-ops.ts'
 
 /** Largest delay one Node timer can represent, mirroring the seam's own bound. */
@@ -249,6 +250,8 @@ export interface ProcHandle {
   readonly pid: number
   readonly collected: { stdout?: OutputCollector; stderr?: OutputCollector }
   readonly stdin: NodeJS.WritableStream | undefined
+  /** Separate byte-mode control channel (fd 7), when the caller requested one. */
+  readonly control: Duplex | undefined
   /** Settles with the root's exit facts; rejects only for spawn-level failures. */
   readonly done: Promise<{ exitCode: number | null; signal: string | null }>
   /**
@@ -298,12 +301,13 @@ export function spawnProcess(
       stdin: 'ignore' | 'pipe' | { readonly data: string }
       stdout: 'pipe' | { maxBytes: number; spillMaxBytes?: number }
       stderr: 'pipe' | { maxBytes: number; spillMaxBytes?: number }
+      control?: 'pipe'
     }
     graceMs: number
     env?: NodeJS.ProcessEnv
   },
   spillDir: string,
-  onPipe?: (kind: 'stdout' | 'stderr', bytes: Buffer) => void,
+  onPipe?: (kind: 'stdout' | 'stderr' | 'control', bytes: Buffer) => void,
 ): ProcHandle {
   if (!Number.isFinite(spec.graceMs) || spec.graceMs <= 0 || spec.graceMs > MAX_TIMER_DELAY_MS) {
     throw new NodeOpError(
@@ -320,14 +324,31 @@ export function spawnProcess(
   const collect = (mode: { maxBytes: number; spillMaxBytes?: number } | 'pipe', label: string) =>
     mode === 'pipe' ? undefined : new OutputCollector(mode.maxBytes, mode.spillMaxBytes, label, spillDir)
 
+  const stdio: StdioOptions = [
+    spec.stdio.stdin === 'ignore' ? 'ignore' : 'pipe',
+    spec.stdio.stdout === 'pipe' ? 'pipe' : 'pipe',
+    spec.stdio.stderr === 'pipe' ? 'pipe' : 'pipe',
+  ]
+  let env = spec.env as NodeJS.ProcessEnv | undefined
+  if (spec.stdio.control === 'pipe') {
+    if (env !== undefined) {
+      for (const key of Object.keys(env)) {
+        if (key.toUpperCase() === 'DSH_SUBPROCESS_CONTROL' && env[key] !== undefined) {
+          throw new NodeOpError('policy', 'DSH_SUBPROCESS_CONTROL is reserved for subprocess control-channel setup')
+        }
+      }
+    }
+    // fd 7 is the inherited byte channel the local provider uses; the child
+    // consumes the private marker and opens the descriptor itself.
+    while (stdio.length < 7) stdio.push('ignore')
+    stdio.push('overlapped')
+    env = { ...(env ?? process.env), DSH_SUBPROCESS_CONTROL: 'pipe' }
+  }
+
   const child = spawn(program, args, {
     cwd: spec.cwd,
-    env: spec.env as NodeJS.ProcessEnv | undefined,
-    stdio: [
-      spec.stdio.stdin === 'ignore' ? 'ignore' : 'pipe',
-      spec.stdio.stdout === 'pipe' ? 'pipe' : 'pipe',
-      spec.stdio.stderr === 'pipe' ? 'pipe' : 'pipe',
-    ],
+    env,
+    stdio,
     // The whole point of this module: a detached child leads its own process
     // group, so `kill(-pid)` reaches every helper it started.
     detached: platform !== 'win32',
@@ -343,6 +364,11 @@ export function spawnProcess(
     if (stderrCollector) stderrCollector.push(chunk)
     else onPipe?.('stderr', chunk)
   })
+  const control = spec.stdio.control === 'pipe'
+    ? (child.stdio as ReadonlyArray<unknown>)[7] as Duplex | undefined
+    : undefined
+  control?.on('data', (chunk: Buffer) => { onPipe?.('control', chunk) })
+  control?.on('error', () => {})
 
   const pid = child.pid ?? -1
   let graceTimer: ReturnType<typeof setTimeout> | undefined
@@ -425,6 +451,7 @@ export function spawnProcess(
       ...stderrCollector !== undefined ? { stderr: stderrCollector } : {},
     },
     stdin: spec.stdio.stdin === 'pipe' ? (child.stdin ?? undefined) : undefined,
+    control,
     done,
     signal,
     terminate,

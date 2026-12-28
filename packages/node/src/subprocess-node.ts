@@ -37,7 +37,7 @@
  * @module @shaowenchen/dsh-remote-node/subprocess
  */
 
-import { Readable, Writable } from 'node:stream'
+import { Duplex, Readable, Writable } from 'node:stream'
 import type { Context } from '@deepseek-ai/cordis'
 import Schema from '@deepseek-ai/schemastery'
 import {
@@ -72,6 +72,7 @@ interface NodeStdio {
   stdin: 'ignore' | 'pipe' | { readonly data: string }
   stdout: 'pipe' | { maxBytes: number; spillMaxBytes?: number }
   stderr: 'pipe' | { maxBytes: number; spillMaxBytes?: number }
+  control?: 'pipe'
 }
 
 /** `proc.spawn`'s result, as it crosses the wire. */
@@ -212,6 +213,26 @@ export class NodeSubprocessRuntime extends SubprocessRuntime {
   }
 
   /**
+   * Inspect shell-selection facts in the node's execution environment.
+   * @param signal - aborts the round-trip.
+   * @returns platform and preferred shell, resolved on the node.
+   */
+  async terminalEnvironment(signal?: AbortSignal): Promise<{
+    platform: 'posix' | 'windows'
+    defaultShell?: string
+  }> {
+    try {
+      return await this.registry.invoke<{ platform: 'posix' | 'windows'; defaultShell?: string }>(
+        'proc.env',
+        {},
+        signal,
+      )
+    } catch (error) {
+      throw asRemoteError(error, 'read terminal environment')
+    }
+  }
+
+  /**
    * Resolve one executable in the node's own namespace.
    * @param command - an absolute path or bare PATH name.
    * @param env - explicit environment used for the lookup.
@@ -254,6 +275,7 @@ export class NodeSubprocessRuntime extends SubprocessRuntime {
       stdin: spec.stdio.stdin,
       stdout: toNodeOutputMode(spec.stdio.stdout, 'stdout'),
       stderr: toNodeOutputMode(spec.stdio.stderr, 'stderr'),
+      ...spec.stdio.control === 'pipe' ? { control: 'pipe' as const } : {},
     }
 
     let stream: NodeStream
@@ -300,22 +322,39 @@ export class NodeSubprocessRuntime extends SubprocessRuntime {
       }
       return existing
     }
+    const control = spec.stdio.control === 'pipe'
+      ? new Duplex({
+          read() { /* pushed by the node's control frames */ },
+          write(chunk, _encoding, callback) {
+            void started.then(() => {
+              stream.write(Buffer.from(chunk), 'control')
+            }).catch(() => {})
+            callback()
+          },
+        })
+      : undefined
     void (async () => {
       try {
         for await (const { kind, bytes } of stream.tagged) {
-          if (kind !== 'stdout' && kind !== 'stderr') continue
-          const sink = pipeFor(kind)
-          sink.push(Buffer.from(bytes))
+          if (kind === 'control') {
+            control?.push(Buffer.from(bytes))
+            continue
+          }
+          if (kind === 'stdout' || kind === 'stderr') {
+            const sink = pipeFor(kind)
+            sink.push(Buffer.from(bytes))
+          }
         }
       } catch (error) {
         for (const sink of pipes.values()) sink.destroy(error as Error)
+        control?.destroy(error as Error)
         return
       }
       for (const sink of pipes.values()) sink.push(null)
+      control?.push(null)
     })()
 
     const handle: SubprocessHandle = {
-      pid: -1,
       stdin: spec.stdio.stdin === 'pipe'
         ? new Writable({
             write(chunk, _encoding, callback) {
@@ -330,6 +369,7 @@ export class NodeSubprocessRuntime extends SubprocessRuntime {
       get stderr(): Readable | undefined {
         return spec.stdio.stderr === 'pipe' ? pipeFor('stderr') : undefined
       },
+      control,
       collected,
       get done(): Promise<SubprocessOutcome> {
         return (async () => {
@@ -374,11 +414,9 @@ export class NodeSubprocessRuntime extends SubprocessRuntime {
       },
     }
 
-    // The handle's pid and collected readers become known only once the node
-    // answers. They are filled in here rather than being part of the object
-    // literal because the seam reads `pid` synchronously and the wire is not.
+    // The collected readers become known only once the node answers, so they
+    // are filled in here after the handle object already exists.
     void started.then((result) => {
-      Object.defineProperty(handle, 'pid', { value: result.pid, enumerable: true, configurable: true })
       for (const which of ['stdout', 'stderr'] as const) {
         if (!result.collected[which]) continue
         const { reader, sync } = this.readerFor(which, result.pid)
@@ -472,6 +510,7 @@ export class NodeSubprocessRuntime extends SubprocessRuntime {
       ...spec.env !== undefined ? { env: spec.env } : {},
       rows: spec.rows,
       cols: spec.cols,
+      terminalType: spec.terminalType,
       graceMs: spec.graceMs,
     })
 
@@ -517,8 +556,17 @@ export class NodeSubprocessRuntime extends SubprocessRuntime {
       async write(data: string): Promise<void> {
         await registry.invoke('tty.write', { pid, data })
       },
+      async resize(cols: number, rows: number): Promise<void> {
+        await registry.invoke('tty.resize', { pid, cols, rows })
+      },
       async inspectForeground(): Promise<SubprocessTerminalForeground | undefined> {
         return await registry.invoke<SubprocessTerminalForeground>('tty.inspect', { pid })
+      },
+      async inspectActivity(): Promise<{ state: 'idle' | 'busy' | 'unknown'; revision: number }> {
+        return await registry.invoke<{ state: 'idle' | 'busy' | 'unknown'; revision: number }>(
+          'tty.activity',
+          { pid },
+        )
       },
       async signalForeground(signal: SubprocessTerminalSignal): Promise<number> {
         return await registry.invoke<number>('tty.signal', { pid, signal })
