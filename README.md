@@ -55,9 +55,9 @@ LSP.
         │    ├ /api/remote.mux   ← browser mux                  │
         │    └ /node/v1          ← node channel                 │
         │                                                       │
-        │  ctx.nodeRegistry ── @shaowenchen/dsh-remote-node            │
-        │  ctx.fs ........... @shaowenchen/dsh-remote-node/fs          │
-        │  ctx.subprocess ... @shaowenchen/dsh-remote-node/subprocess  │
+        │  ctx.nodeRegistry ── dsh-remote-node            │
+        │  ctx.fs ........... dsh-remote-node/fs          │
+        │  ctx.subprocess ... dsh-remote-node/subprocess  │
         └───────────────────────▲───────────────────────────────┘
                                 │ wss, dialled OUT by the node
         ┌───────────────────────┴───────────────────────────────┐
@@ -107,21 +107,20 @@ leave running.
 
 ## Installation
 
-Both installers are `sh` scripts that fetch the source and build it on the
-machine they run on.
+The host plugin is installed from GitHub into a dsh profile; the node agent is
+installed separately on the machine that becomes the execution world.
 
 ### Requirements
 
-They need:
-
 | | Required | For |
 |---|---|---|
-| **Node 22+ and npm** | both machines | building the package |
-| `sh`, `curl`, `tar` | both machines | fetching and unpacking the source |
+| **dsh CLI and pnpm** | the host | installing and updating the plugin from GitHub |
+| **Node 22+ and npm** | the node | building and running `dsh-node` |
+| `sh`, `curl`, `tar` | the node | fetching and unpacking the source |
 
-Nothing else — no package manager, no root, no npm account. `npm` fetches from
-the public registry and needs a few hundred MB of scratch space under
-`$XDG_CACHE_HOME` to build in.
+The host needs no local build: `lib/` ships in the repository. `npm` on the node
+fetches from the public registry and needs a few hundred MB of scratch space
+under `$XDG_CACHE_HOME` to build in.
 
 <details>
 <summary>Installing Node 22 with nvm</summary>
@@ -181,37 +180,78 @@ npm config set registry https://registry.npmmirror.com
 
 </details>
 
-Node runs the build, so **both** the host and the node need it; the node needs
-it at *run* time as well, since `dsh-node` is a Node program.
+`dsh-node` is a Node program, so the node needs Node 22+ both to build and to
+run.
 
-Every block below starts with an empty `PROXY`. **If `github.com` is unreachable
-from that machine — mainland China, typically — set it to a mirror that
-prepends**, e.g. `https://ghproxy.example.com`; leave it empty otherwise.
+The node installer blocks below start with an empty `PROXY`. **If `github.com`
+is unreachable from that machine — mainland China, typically — set it to a
+mirror that prepends**, e.g. `https://ghproxy.example.com`; leave it empty
+otherwise.
 
 ### On the dsh host
 
-```sh
-PROXY=  # if github.com is unreachable, e.g. https://ghproxy.example.com
+Install the plugin from GitHub (the default `master` branch):
 
-curl -fsSL "${PROXY:+$PROXY/}https://raw.githubusercontent.com/shaowenchen/dsh-remote-node/master/scripts/install-host.sh" \
-  | sh -s -- --proxy "$PROXY"
+```sh
+dsh plugin --profile web add github:shaowenchen/dsh-remote-node
 ```
 
-That downloads the package, builds it, links it into the dsh profile, and writes
-the plugin config described in [Configuration](#configuration) into
-`$DSH_HOME/profiles/web/cordis.patch.yml`. It works inside the
-`deepseek-harness-web` container too, where no package manager exists. Skip to
-[On the node](#on-the-node) if you do not want to read the config.
+`dsh plugin` installs the package into the profile's `node_modules` and adds
+`dsh-remote-node` to `dsh.profile.bundles` (the package declares
+`dsh.bundle.patch`). Restart dsh afterwards. To pin a specific commit, append
+`#<commit>` to the source URL.
+
+### Local development and upgrades
+
+Local `link:` and `file:` installs are deprecated and must not be used for this
+plugin. The profile must install `dsh-remote-node` from GitHub, and a change in
+a local checkout only takes effect after it is pushed:
+
+```sh
+git push origin master
+dsh plugin --profile web update dsh-remote-node
+```
+
+If the profile still records a local dependency, replace it once:
+
+```sh
+dsh plugin --profile web remove dsh-remote-node
+dsh plugin --profile web add github:shaowenchen/dsh-remote-node
+```
+
+The profile dependency must be
+`"dsh-remote-node": "github:shaowenchen/dsh-remote-node"`, and
+`node_modules/dsh-remote-node` must be a normal directory copied from GitHub,
+not a symlink. Run these commands when no sessions are running, then restart
+dsh.
+
+### Upgrade
+
+```sh
+dsh plugin --profile web update dsh-remote-node
+# or re-run the install command:
+dsh plugin --profile web add github:shaowenchen/dsh-remote-node
+```
+
+### Configuration helper
+
+`scripts/install-host.sh` installs/updates the plugin from GitHub with `dsh
+plugin` and writes the execution-world configuration described in
+[Configuration](#configuration) (generated credential, adapters, and disabling
+the host providers) into `$DSH_HOME/profiles/web/cordis.patch.yml`:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/shaowenchen/dsh-remote-node/master/scripts/install-host.sh \
+  | sh -s -- --cwd /data/.dsh-remote-node
+```
 
 **`--cwd` is a path on the NODE**, in the node's namespace — not this machine's.
 It defaults to `$HOME/.dsh-remote-node`, which is right for most setups; pass it
 when the work belongs somewhere else, such as a mounted volume:
 
 ```sh
-PROXY=  # if github.com is unreachable, e.g. https://ghproxy.example.com
-
-curl -fsSL "${PROXY:+$PROXY/}https://raw.githubusercontent.com/shaowenchen/dsh-remote-node/master/scripts/install-host.sh" \
-  | sh -s -- --cwd /data/.dsh-remote-node --proxy "$PROXY"
+curl -fsSL https://raw.githubusercontent.com/shaowenchen/dsh-remote-node/master/scripts/install-host.sh \
+  | sh -s -- --cwd /data/.dsh-remote-node
 ```
 
 It is **created if missing** — including parents — by the agent on the node, so
@@ -366,16 +406,16 @@ The config the host installer writes:
 ```yaml
 - insert:
     - id: node-registry
-      name: '@shaowenchen/dsh-remote-node'
+      name: 'dsh-remote-node'
       config:
         cwd: ~/.dsh-remote-node  # working directory ON THE NODE
         credential: <generated by the installer>  # what agents must present
         heartbeatIntervalMs: 2000  # ping cadence and pong deadline
         onDisconnect: orphan       # orphan | terminate node processes on a drop
     - id: fs-node
-      name: '@shaowenchen/dsh-remote-node/fs'          # serves ctx.fs
+      name: 'dsh-remote-node/fs'          # serves ctx.fs
     - id: subprocess-node
-      name: '@shaowenchen/dsh-remote-node/subprocess'  # serves ctx.subprocess
+      name: 'dsh-remote-node/subprocess'  # serves ctx.subprocess
 
 # Exactly one execution world may exist. Leaving the host's own providers
 # mounted beside the node's is a composition error, not a fallback — and
@@ -453,12 +493,11 @@ See [SECURITY.md](SECURITY.md).
 
 ## Development and testing
 
-The code lives in `packages/node` and requires Node **22+** (`engines`). The test
-suite uses Node's built-in test runner, which strips the TypeScript types itself
-— there is no extra test framework to install.
+The code lives at the repository root and requires Node **22+** (`engines`). The
+test suite uses Node's built-in test runner, which strips the TypeScript types
+itself — there is no extra test framework to install.
 
 ```sh
-cd packages/node
 npm ci
 npm run typecheck   # tsc --noEmit
 npm test            # node --test over tests/*.spec.ts
@@ -466,16 +505,19 @@ npm run build       # emits lib/ and lib/types/
 node lib/agent-cli.js --describe
 ```
 
+`lib/` is committed so a GitHub install ships runnable code; rebuild and commit
+it together with source changes before pushing and updating a profile.
+
 CI (`.github/workflows/ci.yml`) runs the same typecheck, test, build, and CLI
 smoke test, plus an install under `NODE_ENV=production` and a check that every
 package entry point resolves.
 
-The tests are `*.spec.ts` under `packages/node/tests/`. They prefer real
-sockets, real HTTP servers, and real `NodeAgent` instances over mocks, and the
-fail-closed and parity suites are the executable contracts for the project:
-a disconnected node must never fall back to the host, and both adapters must
-keep matching the local backends. See [CONTRIBUTING.md](CONTRIBUTING.md) for the
-layout, conventions, and how to add an operation.
+The tests are `*.spec.ts` under `tests/`. They prefer real sockets, real HTTP
+servers, and real `NodeAgent` instances over mocks, and the fail-closed and
+parity suites are the executable contracts for the project: a disconnected node
+must never fall back to the host, and both adapters must keep matching the local
+backends. See [CONTRIBUTING.md](CONTRIBUTING.md) for the layout, conventions,
+and how to add an operation.
 
 ## Contributing
 

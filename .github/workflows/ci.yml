@@ -15,18 +15,8 @@ concurrency:
 
 jobs:
   verify:
-    name: ${{ matrix.package }}
+    name: verify
     runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        # One package, one job. The three entry points (the registry, the
-        # filesystem adapter, and the subprocess adapter) ship together, so
-        # there is no dependency ordering to respect between them.
-        package: [packages/node]
-    defaults:
-      run:
-        working-directory: ${{ matrix.package }}
     steps:
       - uses: actions/checkout@v4
 
@@ -65,9 +55,9 @@ jobs:
         run: |
           node -e "
           Promise.all([
-            import('@shaowenchen/dsh-remote-node'),
-            import('@shaowenchen/dsh-remote-node/fs'),
-            import('@shaowenchen/dsh-remote-node/subprocess'),
+            import('dsh-remote-node'),
+            import('dsh-remote-node/fs'),
+            import('dsh-remote-node/subprocess'),
           ]).then(([root, fs, sub]) => {
             for (const [name, mod] of [['.', root], ['./fs', fs], ['./subprocess', sub]]) {
               if (typeof mod.default !== 'function') {
@@ -86,9 +76,6 @@ jobs:
   install-under-production-env:
     name: install (NODE_ENV=production)
     runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: packages/node
     steps:
       - uses: actions/checkout@v4
 

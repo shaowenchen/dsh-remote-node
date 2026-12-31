@@ -23,7 +23,7 @@
  * treating it as fatal turns a duplicate process (or a fast restart, which is
  * the same race) into a dead node instead of a self-healing one. See
  * {@link AgentOptions.busyRetryMs}.
- * @module @shaowenchen/dsh-remote-node-agent
+ * @module dsh-remote-node-agent
  */
 
 import { hostname, platform, arch, homedir, userInfo } from 'node:os'

@@ -2,8 +2,7 @@
 node_modules/
 .pnpm-store/
 
-# Build output
-lib/
+# Build metadata (lib/ is committed so a GitHub install ships runnable code)
 *.tsbuildinfo
 
 # Test scratch: local dsh installations and throwaway DSH_HOME profiles

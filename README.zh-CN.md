@@ -50,9 +50,9 @@ dsh 的架构里本来就有两条能力接缝（seam），两者合起来定义
         │    ├ /api/remote.mux   ← browser mux                  │
         │    └ /node/v1          ← node channel                 │
         │                                                       │
-        │  ctx.nodeRegistry ── @shaowenchen/dsh-remote-node            │
-        │  ctx.fs ........... @shaowenchen/dsh-remote-node/fs          │
-        │  ctx.subprocess ... @shaowenchen/dsh-remote-node/subprocess  │
+        │  ctx.nodeRegistry ── dsh-remote-node            │
+        │  ctx.fs ........... dsh-remote-node/fs          │
+        │  ctx.subprocess ... dsh-remote-node/subprocess  │
         └───────────────────────▲───────────────────────────────┘
                                 │ wss, dialled OUT by the node
         ┌───────────────────────┴───────────────────────────────┐
@@ -92,19 +92,18 @@ agent 也会保持存活——但请参考[每个节点只跑一个 agent](#在�
 
 ## 安装
 
-两个安装器都是 `sh` 脚本，会在它们所运行的机器上下载源码并完成构建。
+宿主插件从 GitHub 安装进 dsh profile；节点 agent 单独安装在成为执行世界的那台机器上。
 
 ### 环境要求
 
-需要：
-
 | | 要求 | 用途 |
 |---|---|---|
-| **Node 22+ 和 npm** | 两端机器 | 构建本包 |
-| `sh`、`curl`、`tar` | 两端机器 | 下载并解包源码 |
+| **dsh CLI 和 pnpm** | 宿主 | 从 GitHub 安装和更新插件 |
+| **Node 22+ 和 npm** | 节点 | 构建并运行 `dsh-node` |
+| `sh`、`curl`、`tar` | 节点 | 下载并解包源码 |
 
-没有别的要求——不需要包管理器，不需要 root，不需要 npm 账号。`npm` 会从公共 registry
-拉取，并且需要在 `$XDG_CACHE_HOME` 下准备几百 MB 的临时空间用来构建。
+宿主不需要本地构建：`lib/` 已随仓库发布。节点上的 `npm` 会从公共 registry 拉取，并且
+需要在 `$XDG_CACHE_HOME` 下准备几百 MB 的临时空间用来构建。
 
 <details>
 <summary>用 nvm 安装 Node 22</summary>
@@ -159,35 +158,72 @@ npm config set registry https://registry.npmmirror.com
 
 </details>
 
-构建是由 Node 执行的，所以**宿主和节点两端**都需要它；节点在*运行*时同样需要，因为
-`dsh-node` 本身就是一个 Node 程序。
+`dsh-node` 本身就是一个 Node 程序，因此节点在构建和*运行*时都需要 Node 22+。
 
-下面每个代码块都以空的 `PROXY` 开头。**如果那台机器访问不了 `github.com`——通常是中国
-大陆的网络——就把它设为一个前置镜像**，例如 `https://ghproxy.example.com`；否则留空。
+下面节点安装相关的代码块都以空的 `PROXY` 开头。**如果那台机器访问不了
+`github.com`——通常是中国大陆的网络——就把它设为一个前置镜像**，例如
+`https://ghproxy.example.com`；否则留空。
 
 ### 在 dsh 宿主上
 
-```sh
-PROXY=  # 如果 github.com 不可达，例如 https://ghproxy.example.com
+从 GitHub 安装插件（默认 `master` 分支）：
 
-curl -fsSL "${PROXY:+$PROXY/}https://raw.githubusercontent.com/shaowenchen/dsh-remote-node/master/scripts/install-host.sh" \
-  | sh -s -- --proxy "$PROXY"
+```sh
+dsh plugin --profile web add github:shaowenchen/dsh-remote-node
 ```
 
-它会下载本包、完成构建、链接进 dsh profile，并把[配置](#配置)一节里描述的插件
-配置写入 `$DSH_HOME/profiles/web/cordis.patch.yml`。它也能在
-`deepseek-harness-web` 容器里工作，那种环境里没有包管理器。如果不想看配置细节，可以直接
-跳到[在节点上](#在节点上)。
+`dsh plugin` 会把包安装进 profile 的 `node_modules`，并把 `dsh-remote-node` 加进
+`dsh.profile.bundles`（包声明了 `dsh.bundle.patch`）。之后重启 dsh。要固定某个提交，
+在源地址后追加 `#<commit>`。
+
+### 本地开发与升级
+
+本插件已废弃 `link:` / `file:` 本地安装方式，profile 必须从 GitHub 安装
+`dsh-remote-node`。本地 checkout 里的改动只有推送后才会生效：
+
+```sh
+git push origin master
+dsh plugin --profile web update dsh-remote-node
+```
+
+如果 profile 里还记录着本地依赖，替换一次：
+
+```sh
+dsh plugin --profile web remove dsh-remote-node
+dsh plugin --profile web add github:shaowenchen/dsh-remote-node
+```
+
+profile 的依赖必须写成
+`"dsh-remote-node": "github:shaowenchen/dsh-remote-node"`，且
+`node_modules/dsh-remote-node` 必须是 GitHub 复制下来的实体目录，不能是软链接。
+请在无会话运行时执行这些命令，然后重启 dsh。
+
+### 升级
+
+```sh
+dsh plugin --profile web update dsh-remote-node
+# 或者重新执行安装命令：
+dsh plugin --profile web add github:shaowenchen/dsh-remote-node
+```
+
+### 配置辅助脚本
+
+`scripts/install-host.sh` 会用 `dsh plugin` 从 GitHub 安装/更新插件，并把
+[配置](#配置)一节里的执行世界配置（生成凭据、适配器、禁用宿主 provider）写入
+`$DSH_HOME/profiles/web/cordis.patch.yml`：
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/shaowenchen/dsh-remote-node/master/scripts/install-host.sh \
+  | sh -s -- --cwd /data/.dsh-remote-node
+```
 
 **`--cwd` 是节点上的路径**，属于节点的命名空间，而不是这台机器的。它默认指向
 `$HOME/.dsh-remote-node`，对大多数场景都合适；如果工作应该放在别处（比如挂载的卷），
 就显式传入：
 
 ```sh
-PROXY=  # 如果 github.com 不可达，例如 https://ghproxy.example.com
-
-curl -fsSL "${PROXY:+$PROXY/}https://raw.githubusercontent.com/shaowenchen/dsh-remote-node/master/scripts/install-host.sh" \
-  | sh -s -- --cwd /data/.dsh-remote-node --proxy "$PROXY"
+curl -fsSL https://raw.githubusercontent.com/shaowenchen/dsh-remote-node/master/scripts/install-host.sh \
+  | sh -s -- --cwd /data/.dsh-remote-node
 ```
 
 这个目录会由节点上的 agent **在缺失时创建**（包括各级父目录），所以不需要手工准备。
@@ -320,16 +356,16 @@ curl -fsSL "${PROXY:+$PROXY/}https://raw.githubusercontent.com/shaowenchen/dsh-r
 ```yaml
 - insert:
     - id: node-registry
-      name: '@shaowenchen/dsh-remote-node'
+      name: 'dsh-remote-node'
       config:
         cwd: ~/.dsh-remote-node  # 节点上的工作目录
         credential: <由安装器生成>  # agent 必须出示的凭据
         heartbeatIntervalMs: 2000  # 心跳间隔和 pong 截止时间
         onDisconnect: orphan       # orphan | terminate（断线时终止节点进程）
     - id: fs-node
-      name: '@shaowenchen/dsh-remote-node/fs'          # 提供 ctx.fs
+      name: 'dsh-remote-node/fs'          # 提供 ctx.fs
     - id: subprocess-node
-      name: '@shaowenchen/dsh-remote-node/subprocess'  # 提供 ctx.subprocess
+      name: 'dsh-remote-node/subprocess'  # 提供 ctx.subprocess
 
 # 只能存在一个执行世界。把宿主自己的 provider 和节点的一起挂着是组合错误，
 # 不是回退方案——而且最终哪一个生效会悄悄决定 agent 的工作发生在哪里。
@@ -398,11 +434,10 @@ curl -fsSL "${PROXY:+$PROXY/}https://raw.githubusercontent.com/shaowenchen/dsh-r
 
 ## 开发与测试
 
-代码在 `packages/node` 下，要求 Node **22+**（`engines`）。测试套件使用 Node 内置的
-test runner，它会自己剥离 TypeScript 类型——不需要额外安装测试框架。
+代码在仓库根目录，要求 Node **22+**（`engines`）。测试套件使用 Node 内置的 test
+runner，它会自己剥离 TypeScript 类型——不需要额外安装测试框架。
 
 ```sh
-cd packages/node
 npm ci
 npm run typecheck   # tsc --noEmit
 npm test            # node --test 运行 tests/*.spec.ts
@@ -410,13 +445,16 @@ npm run build       # 生成 lib/ 和 lib/types/
 node lib/agent-cli.js --describe
 ```
 
+`lib/` 会随仓库提交，这样从 GitHub 安装时直接就带有可运行的代码；修改源码后需要重新
+构建，并把 `lib/` 和源码一起提交、推送，再更新 profile。
+
 CI（`.github/workflows/ci.yml`）会跑同样的 typecheck、test、build 和 CLI 冒烟测试，
 还会在 `NODE_ENV=production` 下执行一次安装，并检查每个包入口都能解析。
 
-测试是 `packages/node/tests/` 下的 `*.spec.ts`。它们优先使用真实的 socket、真实的 HTTP
-服务器和真实的 `NodeAgent`，而不是 mock；其中 fail-closed 和 parity 两个测试套件是本
-项目的可执行契约：断开的节点绝不能回退到宿主，两个适配器必须持续与本地后端保持一致。
-关于目录布局、约定以及如何新增一个操作，见 [CONTRIBUTING.md](CONTRIBUTING.md)。
+测试是 `tests/` 下的 `*.spec.ts`。它们优先使用真实的 socket、真实的 HTTP 服务器和真实的
+`NodeAgent`，而不是 mock；其中 fail-closed 和 parity 两个测试套件是本项目的可执行契约：
+断开的节点绝不能回退到宿主，两个适配器必须持续与本地后端保持一致。关于目录布局、约定
+以及如何新增一个操作，见 [CONTRIBUTING.md](CONTRIBUTING.md)。
 
 ## 参与贡献
 

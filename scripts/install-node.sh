@@ -98,15 +98,15 @@ gh_url() {
 # ── 1. Resolve the source ────────────────────────────────────────────────────
 if [ -n "$SOURCE_DIR" ]; then
   SRC_KIND="local checkout ($SOURCE_DIR)"
-  PKG_DIR="$SOURCE_DIR/packages/node"
+  PKG_DIR="$SOURCE_DIR"
   USE_LOCAL=1
-elif [ -f "$CLONE_ROOT/packages/node/package.json" ]; then
+elif [ -f "$CLONE_ROOT/package.json" ]; then
   SRC_KIND="local checkout ($CLONE_ROOT)"
-  PKG_DIR="$CLONE_ROOT/packages/node"
+  PKG_DIR="$CLONE_ROOT"
   USE_LOCAL=1
 else
   SRC_KIND="$REPO_URL @ $REF"
-  PKG_DIR="$CACHE_DIR/$REF/packages/node"
+  PKG_DIR="$CACHE_DIR/$REF"
   USE_LOCAL=0
 fi
 ARCHIVE_URL=$(gh_url "$REPO_URL/archive/$REF.tar.gz")
@@ -151,12 +151,12 @@ else
       rm -rf "$staging"
       die "could not download $ARCHIVE_URL — is \"$REF\" a branch, tag, or commit?"
     fi
-    [ -f "$staging/packages/node/package.json" ] || { rm -rf "$staging"; die "downloaded tree has no packages/node/package.json"; }
+    [ -f "$staging/package.json" ] || { rm -rf "$staging"; die "downloaded tree has no package.json"; }
     rm -rf "$CACHE_DIR/$REF.old"
     if [ -e "$CACHE_DIR/$REF" ]; then mv "$CACHE_DIR/$REF" "$CACHE_DIR/$REF.old"; fi
     mv "$staging" "$CACHE_DIR/$REF"
     rm -rf "$CACHE_DIR/$REF.old"
-    [ -f "$PKG_DIR/package.json" ] || die "downloaded tree has no packages/node/package.json"
+    [ -f "$PKG_DIR/package.json" ] || die "downloaded tree has no package.json"
   fi
   say "      ok"
 fi

@@ -1,5 +1,5 @@
 {
-  "name": "@shaowenchen/dsh-remote-node",
+  "name": "dsh-remote-node",
   "version": "0.1.0",
   "description": "Turn a remote machine into a DeepSeek Harness (dsh) execution world: the node dials into dsh, no inbound port needed",
   "license": "MIT",
@@ -52,8 +52,7 @@
   ],
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/shaowenchen/dsh-remote-node.git",
-    "directory": "packages/node"
+    "url": "git+https://github.com/shaowenchen/dsh-remote-node.git"
   },
   "publishConfig": {
     "access": "public"

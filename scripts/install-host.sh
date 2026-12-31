@@ -1,9 +1,10 @@
 #!/bin/sh
-# Install the dsh-remote-node plugin into a local dsh profile.
+# Install/update the dsh-remote-node plugin from GitHub and configure it in a
+# local dsh profile.
 #
-# Sources the plugin straight from GitHub, so no clone is needed. Every step is
-# idempotent, so this doubles as the upgrade path: re-run it to pick up a newer
-# revision.
+# The plugin itself is installed with `dsh plugin ... add/update` from
+# github.com; local `link:` / `file:` installs are deprecated. Every step is
+# idempotent, so re-running updates the plugin and repairs the profile config.
 #
 # Usage:
 #   ./install-host.sh [options]
@@ -16,21 +17,14 @@
 #                      a node that is already connected. A generated value is
 #                      32 characters of [A-Za-z0-9] containing at least one
 #                      upper-case letter, one lower-case letter, and one digit.
-#   --ref REF          Branch, tag, or commit to install (default: master)
-#   --source DIR       Use a local checkout instead of downloading
-#   --proxy URL        Mirror to fetch GitHub through, PREPENDED to the URL:
-#                      --proxy https://ghproxy.example.com fetches
-#                      https://ghproxy.example.com/https://github.com/...
-#                      (also read from $DSH_PROXY)
 #   --dsh-home DIR     dsh home (default: $DSH_HOME, else ~/.dsh)
 #   --dry-run          Print what would happen, change nothing
 #   -h, --help         Show this help
 #
-# Why a script instead of npm: the plugin is not published to the npm registry,
-# and it lives in a subdirectory of its repository, which npm cannot install
-# from a git URL. Downloading the release tarball and linking it is therefore the
-# honest install path — and it is also the one that works inside the
-# deepseek-harness-web container, which ships Node but no package manager.
+# This script is a configuration helper around `dsh plugin`: it generates the
+# credential, writes the node channel and adapters into the profile patch, and
+# disables the host's own execution world. The plugin package is always fetched
+# from GitHub, never from a local directory.
 #
 # Why the workspace default is $HOME/.dsh-remote-node rather than
 # /srv/workspace or $HOME/workspace:
@@ -49,13 +43,10 @@
 set -eu
 
 REPO_URL="https://github.com/shaowenchen/dsh-remote-node"
+REPO_SPEC="github:shaowenchen/dsh-remote-node"
 DSH_HOME="${DSH_HOME:-$HOME/.dsh}"
-CACHE_DIR="${DSH_NODE_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/dsh-remote-node}"
 WORKSPACE_CWD=""
 CREDENTIAL=""
-REF="master"
-SOURCE_DIR=""
-PROXY="${DSH_PROXY:-}"
 DRY_RUN=0
 
 while [ $# -gt 0 ]; do
@@ -63,60 +54,41 @@ while [ $# -gt 0 ]; do
     --dsh-home) DSH_HOME="$2"; shift 2 ;;
     --cwd) WORKSPACE_CWD="$2"; shift 2 ;;
     --credential) CREDENTIAL="$2"; shift 2 ;;
-    --ref) REF="$2"; shift 2 ;;
-    --source) SOURCE_DIR="$2"; shift 2 ;;
-    --proxy) PROXY="$2"; shift 2 ;;
     --dry-run) DRY_RUN=1; shift ;;
     -h|--help)
-      sed -n '2,27p' "$0" | sed 's/^# \{0,1\}//'
+      sed -n '2,22p' "$0" | sed 's/^# \{0,1\}//'
       exit 0 ;;
     *) echo "install-host: unknown argument: $1" >&2; exit 2 ;;
   esac
 done
 
-# Locate the script for local-checkout detection. When the script is piped in
-# (`curl … | sh`), `$0` is just the interpreter name, so there is no checkout to
-# find — skip the check rather than resolving a bogus path.
-case "$0" in
-  */*) SELF="$0" ;;
-  *)   SELF="" ;;
-esac
-if [ -n "$SELF" ]; then
-  SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$SELF")" && pwd)
-  CLONE_ROOT=$(dirname -- "$SCRIPT_DIR")
-else
-  CLONE_ROOT=""
-fi
-
 PROFILE_DIR="$DSH_HOME/profiles/web"
-SCOPE_DIR="$PROFILE_DIR/node_modules/@shaowenchen"
-# The directory name is the package name, minus the scope. dsh resolves a
-# plugin by name from this directory, so they must match exactly — the `curl |
-# sh` path in the README creates the same layout by hand and says so.
-LINK_PATH="$SCOPE_DIR/dsh-remote-node"
 PATCH_FILE="$PROFILE_DIR/cordis.patch.yml"
 
 say() { printf '%s\n' "$*"; }
-run() { if [ "$DRY_RUN" -eq 1 ]; then say "  would: $*"; else "$@"; fi; }
 die() { echo "install-host: $*" >&2; exit 1; }
 
-# ── the GitHub mirror ────────────────────────────────────────────────────────
-# `--proxy URL` (or $DSH_PROXY) names a mirror that fetches GitHub for a network
-# that cannot reach it. The contract is PREPEND, not "an alternative host": the
-# whole original URL stays intact behind the prefix, and the authority is split
-# off first because the result is parsed as one URL, so a colon or a doubled
-# slash there is a malformed one rather than a path the mirror can strip again.
-#
-#   source: https://github.com/o/r                        (scheme + authority)
-#   rest:   /shaowenchen/dsh-remote-node     (path)
-#   out:    https://mirror/https://github.com/o/r         -- one slash joined
-gh_url() {
-  [ -n "$PROXY" ] || { printf '%s' "$1"; return; }
-  _scheme=${1%%://*}
-  _rest=${1#*://}
-  _authority=${_rest%%/*}
-  _path=${_rest#"$_authority"}
-  printf '%s/%s://%s%s' "${PROXY%/}" "$_scheme" "$_authority" "$_path"
+# Find the dsh binary. It is installed globally in the web container (that is
+# how it is launched), but a developer running this against a local profile may
+# have it only inside a node_modules tree — so PATH is tried first and a couple
+# of well-known npm global locations after it, rather than assuming.
+find_dsh() {
+  if command -v dsh >/dev/null 2>&1; then
+    command -v dsh
+    return 0
+  fi
+  for candidate in \
+    "${npm_config_prefix:-}/bin/dsh" \
+    /usr/local/bin/dsh \
+    /usr/bin/dsh \
+    "$HOME/.local/bin/dsh"
+  do
+    if [ -n "$candidate" ] && [ -x "$candidate" ]; then
+      printf '%s\n' "$candidate"
+      return 0
+    fi
+  done
+  return 1
 }
 
 # ── credential generation ────────────────────────────────────────────────────
@@ -185,132 +157,40 @@ generate_credential() {
   done
 }
 
-# ── 1. Resolve the source ────────────────────────────────────────────────────
-#
-# Prefer a local checkout when the script is being run from one (a developer
-# installing their working tree), otherwise download the tarball. Either way the
-# result is a directory containing packages/node.
-if [ -n "$SOURCE_DIR" ]; then
-  SRC_KIND="local checkout ($SOURCE_DIR)"
-  PKG_DIR="$SOURCE_DIR/packages/node"
-  [ -n "$WORKSPACE_CWD" ] || WORKSPACE_CWD=${HOME:-/root}/.dsh-remote-node
-elif [ -f "$CLONE_ROOT/packages/node/package.json" ]; then
-  SRC_KIND="local checkout ($CLONE_ROOT)"
-  PKG_DIR="$CLONE_ROOT/packages/node"
-  [ -n "$WORKSPACE_CWD" ] || WORKSPACE_CWD=${HOME:-/root}/.dsh-remote-node
-else
-  SRC_KIND="$REPO_URL @ $REF"
-  PKG_DIR="$CACHE_DIR/$REF/packages/node"
-  [ -n "$WORKSPACE_CWD" ] || WORKSPACE_CWD=${HOME:-/root}/.dsh-remote-node
-fi
-ARCHIVE_URL=$(gh_url "$REPO_URL/archive/$REF.tar.gz")
-
+# ── 1. Install/update the plugin from GitHub ────────────────────────────────
+DSH_BIN=$(find_dsh 2>/dev/null || true)
 say "dsh-remote-node installer"
-say "  source:  $SRC_KIND"
-say "  package: $PKG_DIR"
+say "  source:  $REPO_SPEC"
 say "  profile: $PROFILE_DIR"
-# Printed whenever a mirror is in play, on every path — including the two that
-# download nothing. A proxy that is set but silently unused is the failure worth
-# designing out: the operator who passed it is on a network where the direct URL
-# does not work, so "it is being honoured" has to be visible rather than
-# inferred from which URL the error message happened to name.
-[ -z "$PROXY" ] || say "  proxy:   $PROXY"
 [ "$DRY_RUN" -eq 1 ] && say "  (dry run — nothing will be written)"
 say ""
 
-# ── 2. Fetch (when not using a local checkout) ───────────────────────────────
-if [ -z "$SOURCE_DIR" ] && [ ! -f "$CLONE_ROOT/packages/node/package.json" ]; then
-  say "[1/5] downloading"
-  if [ "$DRY_RUN" -eq 1 ]; then
-    say "  would: download $ARCHIVE_URL"
-    say "  would: extract to $CACHE_DIR/$REF"
-  else
-    command -v curl >/dev/null 2>&1 || die "curl is required to download $REF"
-    command -v tar  >/dev/null 2>&1 || die "tar is required to unpack $REF"
-    mkdir -p "$CACHE_DIR"
-    # Build the new tree BESIDE the old one and swap it in, never replacing the
-    # old tree in place.
-    #
-    # Replacing wholesale is still the rule — a stale file surviving from a
-    # previous ref is exactly the silent drift this installer exists to avoid.
-    # But `rm -rf` of a directory a RUNNING dsh has open is not a safe way to do
-    # it: the symlink into the profile points here, and when a recursive watcher
-    # (this profile reloads patches live) rescans it mid-download, the missing
-    # path arrives as an unhandled `ENOENT: scandir .../node_modules/zod` that
-    # takes the host process down. The window is real and this has happened.
-    #
-    # A rename is atomic, so any watcher sees the old tree or the new one and
-    # never a hole between them. Downloading into a scratch dir first also means
-    # a failed fetch leaves the working install untouched.
-    staging="$CACHE_DIR/.staging.$REF.$$"
-    rm -rf "$staging"
-    mkdir -p "$staging"
-    if ! curl -fsSL "$ARCHIVE_URL" | tar -xz -C "$staging" --strip-components=1; then
-      rm -rf "$staging"
-      die "could not download $ARCHIVE_URL — is \"$REF\" a branch, tag, or commit?"
-    fi
-    [ -f "$staging/packages/node/package.json" ] || { rm -rf "$staging"; die "downloaded tree has no packages/node/package.json"; }
-    rm -rf "$CACHE_DIR/$REF.old"
-    if [ -e "$CACHE_DIR/$REF" ]; then mv "$CACHE_DIR/$REF" "$CACHE_DIR/$REF.old"; fi
-    mv "$staging" "$CACHE_DIR/$REF"
-    rm -rf "$CACHE_DIR/$REF.old"
-    [ -f "$PKG_DIR/package.json" ] || die "downloaded tree has no packages/node/package.json"
-  fi
-  say "      ok"
-else
-  say "[1/5] using the local checkout — skipping download"
-fi
-
-[ -f "$PKG_DIR/package.json" ] || [ "$DRY_RUN" -eq 1 ] || die "no package.json at $PKG_DIR"
-
-# ── 3. Build ─────────────────────────────────────────────────────────────────
-# `npm ci` when a lockfile is present so the install is reproducible.
-#
-# One package carries all three entry points — the registry and both adapters —
-# so there is nothing to build in dependency order.
-#
-# `--include=dev` is load-bearing, not tidiness. TypeScript is a devDependency
-# and building needs it, but npm skips devDependencies whenever NODE_ENV is
-# production — which is exactly how a deployment container is configured. This
-# script ran without the flag and failed on those hosts with `tsc: not found`,
-# while passing everywhere NODE_ENV was unset. Asking for dev deps explicitly
-# makes the build independent of that variable.
-say "[2/5] installing dependencies and building"
+say "[1/3] installing/updating the plugin from GitHub"
 if [ "$DRY_RUN" -eq 1 ]; then
-  say "  would: npm ci (or npm install) and npm run build in $PKG_DIR"
+  say "  would: dsh plugin --profile web add $REPO_SPEC"
+  say "         (or update dsh-remote-node when the profile already depends on it)"
+elif [ -z "$DSH_BIN" ]; then
+  die "dsh binary not found; run this by hand: dsh plugin --profile web add $REPO_SPEC"
 else
-  command -v npm >/dev/null 2>&1 || die "npm is required to build; install Node 22+ first"
-  if [ -f "$PKG_DIR/package-lock.json" ]; then
-    ( cd "$PKG_DIR" && npm ci --include=dev --no-audit --no-fund >/dev/null 2>&1 || npm install --include=dev --no-audit --no-fund >/dev/null )
+  # Serialize profile writes with the other plugin sessions.
+  if command -v flock >/dev/null 2>&1; then
+    exec 9>"${DSH_PROFILE_LOCK:-/tmp/dsh-profile-web.lock}"
+    flock 9
+  fi
+  if grep -Eq '"dsh-remote-node"[[:space:]]*:[[:space:]]*"(link:|file:)' "$PROFILE_DIR/package.json" 2>/dev/null; then
+    say "      replacing the deprecated local dependency with the GitHub source"
+    DSH_HOME="$DSH_HOME" "$DSH_BIN" plugin --profile web remove dsh-remote-node
+    DSH_HOME="$DSH_HOME" "$DSH_BIN" plugin --profile web add "$REPO_SPEC"
+  elif grep -q '"dsh-remote-node"[[:space:]]*:' "$PROFILE_DIR/package.json" 2>/dev/null; then
+    say "      updating the existing GitHub dependency"
+    DSH_HOME="$DSH_HOME" "$DSH_BIN" plugin --profile web update dsh-remote-node
   else
-    ( cd "$PKG_DIR" && npm install --include=dev --no-audit --no-fund >/dev/null )
+    say "      adding the GitHub dependency"
+    DSH_HOME="$DSH_HOME" "$DSH_BIN" plugin --profile web add "$REPO_SPEC"
   fi
-  ( cd "$PKG_DIR" && npm run build >/dev/null )
-  [ -f "$PKG_DIR/lib/index.js" ] || die "build produced no lib/index.js"
-  # The adapters are the point of the package; a build that dropped them would
-  # otherwise install cleanly and simply never work.
-  [ -f "$PKG_DIR/lib/fs-node.js" ] || die "build produced no lib/fs-node.js"
-  [ -f "$PKG_DIR/lib/subprocess-node.js" ] || die "build produced no lib/subprocess-node.js"
 fi
 say "      ok"
-
-# ── 4. Link into the profile ─────────────────────────────────────────────────
-# dsh resolves the plugin by package name from the profile's own node_modules,
-# and the profile supplies the module fallback that keeps one shared cordis
-# instance.
-say "[3/5] linking into the web profile"
-run mkdir -p "$SCOPE_DIR"
-if [ "$DRY_RUN" -eq 0 ]; then
-  # Replace any previous link, but never delete a real directory someone else
-  # may own: refuse instead, so an unexpected layout surfaces rather than being
-  # silently destroyed.
-  if [ -e "$LINK_PATH" ] && [ ! -L "$LINK_PATH" ]; then
-    die "$LINK_PATH exists and is not a symlink; move it aside first"
-  fi
-  rm -f "$LINK_PATH"
-  ln -s "$PKG_DIR" "$LINK_PATH"
-fi
-say "      ok"
+say ""
 
 # ── 5. Register the plugin in the patch layer ────────────────────────────────
 # Appended, never overwritten: the file may already carry unrelated patches, and
@@ -328,7 +208,7 @@ say "      ok"
 # That asymmetry is why the disable block can simply be appended every run: the
 # operation is idempotent by construction, so a re-run repairs a half-finished
 # install instead of stopping and asking the operator to finish it by hand.
-say "[4/5] registering the node channel in the patch layer"
+say "[2/3] registering the node channel in the patch layer"
 
 # The credential is resolved HERE, before the branch below, because it is needed
 # on every path — including the one where the registry row already exists. It
@@ -422,7 +302,7 @@ else
     printf '\n# ── remote node execution world (added by scripts/install-host.sh) ──\n'
     printf -- '- insert:\n'
     printf -- '    - id: node-registry\n'
-    printf -- "      name: '@shaowenchen/dsh-remote-node'\n"
+    printf -- "      name: 'dsh-remote-node'\n"
     printf -- '      config:\n'
     printf -- '        cwd: %s\n' "$WORKSPACE_CWD"
     printf -- '        credential: %s\n' "$CREDENTIAL"
@@ -434,9 +314,9 @@ else
     # this same package, behind subpath entry points, so no second install is
     # involved.
     printf -- '    - id: fs-node\n'
-    printf -- "      name: '@shaowenchen/dsh-remote-node/fs'\n"
+    printf -- "      name: 'dsh-remote-node/fs'\n"
     printf -- '    - id: subprocess-node\n'
-    printf -- "      name: '@shaowenchen/dsh-remote-node/subprocess'\n"
+    printf -- "      name: 'dsh-remote-node/subprocess'\n"
   } >> "$PATCH_FILE"
   say "      ok"
 fi
@@ -486,22 +366,7 @@ fi
 # cannot be imported, so it proves the YAML parses and nothing more. The check
 # below is about ids that are still ENABLED, which `--dump-config` does show
 # faithfully (a `disabled: true` line appears beside the entry).
-say "[4b/5] checking the composition can actually boot"
-# Find dsh. It is installed globally in the web container (that is how it is
-# launched), but a developer running this against a local profile may have it
-# only inside a node_modules tree — so PATH is tried first and a couple of
-# well-known npm global locations after it, rather than assuming.
-DSH_BIN=$(command -v dsh 2>/dev/null || true)
-if [ -z "$DSH_BIN" ]; then
-  for candidate in \
-    "${npm_config_prefix:-}/bin/dsh" \
-    /usr/local/bin/dsh \
-    /usr/bin/dsh \
-    "$HOME/.local/bin/dsh"
-  do
-    if [ -n "$candidate" ] && [ -x "$candidate" ]; then DSH_BIN="$candidate"; break; fi
-  done
-fi
+say "[2b/3] checking the composition can actually boot"
 if [ "$DRY_RUN" -eq 1 ]; then
   say "      skipped (dry run)"
 elif [ -z "$DSH_BIN" ]; then
@@ -573,7 +438,7 @@ else
 fi
 
 # ── 6. Report what is still manual ───────────────────────────────────────────
-say "[5/5] done"
+say "[3/3] done"
 say ""
 say "RESTART dsh. The patch layer is read at startup, so a running host has"
 say "not picked any of this up yet."

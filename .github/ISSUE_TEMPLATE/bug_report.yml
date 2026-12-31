@@ -26,7 +26,6 @@ body:
       description: The smallest thing that shows the problem, as exact commands.
       render: shell
       placeholder: |
-        cd packages/node
         npm ci && npm run build
         dsh-node --url wss://host/node/v1 --credential test --cwd ~/.dsh-remote-node
     validations:
@@ -45,7 +44,7 @@ body:
     id: version
     attributes:
       label: Package version
-      description: The `@shaowenchen/dsh-remote-node` version, or the commit you built from.
+      description: The `dsh-remote-node` version, or the commit you built from.
       placeholder: 0.1.0
     validations:
       required: true

@@ -60,6 +60,7 @@ if [ "$DO_HOST" -eq 0 ] && [ "$DO_NODE" -eq 0 ]; then
 fi
 
 PROFILE_DIR="$DSH_HOME/profiles/web"
+PROFILE_MANIFEST="$PROFILE_DIR/package.json"
 SCOPE_DIR="$PROFILE_DIR/node_modules/@shaowenchen"
 LINK_PATH="$SCOPE_DIR/dsh-remote-node"
 PATCH_FILE="$PROFILE_DIR/cordis.patch.yml"
@@ -134,6 +135,11 @@ strip_our_blocks() {
 
 uninstall_host() {
   found=0
+  has_dep=0
+  if [ -f "$PROFILE_MANIFEST" ] && grep -q '"dsh-remote-node"[[:space:]]*:' "$PROFILE_MANIFEST" 2>/dev/null; then
+    found=1
+    has_dep=1
+  fi
   [ -L "$LINK_PATH" ] || [ -e "$LINK_PATH" ] && found=1
   [ -f "$PATCH_FILE" ] && grep -q 'install-host.sh' "$PATCH_FILE" 2>/dev/null && found=1
 
@@ -144,7 +150,29 @@ uninstall_host() {
   [ "$AUTO" -eq 1 ] && say "host:"
   say "[host] removing the plugin and its configuration"
 
-  # 1. The link. A symlink is ours to remove; a real directory is not — that is
+  # 1. The profile dependency installed from GitHub (or a deprecated local
+  #    link:/file: spec). `dsh plugin remove` also drops the bundle selection
+  #    and the installed package directory.
+  if [ "$has_dep" -eq 1 ]; then
+    if [ "$DRY_RUN" -eq 1 ]; then
+      say "  would: dsh plugin --profile web remove dsh-remote-node"
+    else
+      DSH_BIN=$(command -v dsh 2>/dev/null || true)
+      if [ -z "$DSH_BIN" ]; then
+        say "  !! dsh not found on PATH; remove the dependency by hand:"
+        say "       dsh plugin --profile web remove dsh-remote-node"
+      else
+        if command -v flock >/dev/null 2>&1; then
+          exec 9>"${DSH_PROFILE_LOCK:-/tmp/dsh-profile-web.lock}"
+          flock 9
+        fi
+        act "remove profile dependency dsh-remote-node"
+        DSH_HOME="$DSH_HOME" "$DSH_BIN" plugin --profile web remove dsh-remote-node
+      fi
+    fi
+  fi
+
+  # 2. Legacy link. A symlink is ours to remove; a real directory is not — that is
   #    someone else's checkout and deleting it would be destroying data.
   if [ -L "$LINK_PATH" ]; then
     act "remove symlink $LINK_PATH"
@@ -157,7 +185,7 @@ uninstall_host() {
   # The scope directory is ours only when it is now empty.
   if [ -d "$SCOPE_DIR" ] && [ "$DRY_RUN" -eq 0 ]; then rmdir "$SCOPE_DIR" 2>/dev/null || true; fi
 
-  # 2. The patch entries.
+  # 3. The patch entries.
   if [ -f "$PATCH_FILE" ] && grep -q 'install-host.sh' "$PATCH_FILE" 2>/dev/null; then
     tmp="$PATCH_FILE.tmp.$$"
     if [ "$DRY_RUN" -eq 1 ]; then

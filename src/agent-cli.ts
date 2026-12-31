@@ -4,7 +4,7 @@
  *
  * Kept as a thin argument parser over {@link NodeAgent}: the connection logic
  * lives in `agent.ts` so it can be embedded and tested without a process.
- * @module @shaowenchen/dsh-remote-node-agent/cli
+ * @module dsh-remote-node-agent/cli
  */
 
 import { parseArgs } from 'node:util'

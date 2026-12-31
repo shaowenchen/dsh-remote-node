@@ -6,7 +6,6 @@ are the things that are not obvious from reading it.
 ## Setup
 
 ```sh
-cd packages/node
 npm ci
 npm run build
 ```
@@ -80,7 +79,7 @@ Source imports carry explicit `.ts` extensions (`./agent.ts`) and include the
 
 ## Tests
 
-- Tests are `*.spec.ts` under `packages/node/tests/` and run with
+- Tests are `*.spec.ts` under `tests/` and run with
   `node --test --test-timeout=15000 "tests/*.spec.ts"`.
 - Prefer a real socket, a real HTTP server, and a real `NodeAgent` over a mock.
   The properties this project cares about are about what crosses the wire.
