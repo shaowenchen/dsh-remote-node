@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Remote Node",
+    "description": "Turn a remote machine into a DeepSeek Harness execution world; the node dials out to dsh with no inbound port."
+  }
+}

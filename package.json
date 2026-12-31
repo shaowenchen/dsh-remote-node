@@ -24,11 +24,13 @@
       "types": "./lib/types/subprocess-node.d.ts",
       "default": "./lib/subprocess-node.js"
     },
+    "./locale/*.json": "./locale/*.json",
     "./package.json": "./package.json"
   },
   "files": [
     "lib/**/*.js",
     "lib/types/**/*.d.ts",
+    "locale/*.json",
     "cordis.patch.yml",
     "README.md"
   ],

@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Remote Node",
+    "description": "把远程机器变成 DeepSeek Harness 的执行世界；节点主动连入 dsh，无需入站端口。"
+  }
+}
